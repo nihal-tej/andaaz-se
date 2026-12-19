@@ -5,6 +5,7 @@ import mimetypes
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -47,14 +48,19 @@ AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 RECIPES_DIR.mkdir(parents=True, exist_ok=True)
 FRAMES_DIR.mkdir(parents=True, exist_ok=True)
 
-MAX_MEDIA_MB = int(os.environ.get("MAX_UPLOAD_MB", "200"))
+MAX_MEDIA_MB = int(os.environ.get("MAX_UPLOAD_MB", "25"))
 MAX_MEDIA_BYTES = MAX_MEDIA_MB * 1024 * 1024
+MEDIA_RETENTION_DAYS = int(os.environ.get("MEDIA_RETENTION_DAYS", "7"))
 
 NOT_RECIPE_MESSAGE = (
     "This does not appear to be a recipe video or audio. Please upload a recipe video."
 )
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp"}
+ALLOWED_MEDIA_EXTENSIONS = {
+    ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".webm",
+    ".mp4", ".mov", ".m4v", ".mkv", ".aac",
+}
 MEDIA_MIME_OVERRIDES = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
@@ -65,6 +71,7 @@ MEDIA_MIME_OVERRIDES = {
     ".m4a": "audio/mp4",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
+    ".flac": "audio/flac",
     ".ogg": "audio/ogg",
     ".aac": "audio/aac",
 }
@@ -81,6 +88,22 @@ app = FastAPI(title="Andaaz Se Local API")
 # Holds transient non-recipe / failure results so active polling can show the message
 # without persisting invalid items into local_data/.
 _EPHEMERAL_RESULTS: dict[str, dict[str, Any]] = {}
+
+
+def _prune_expired_media(retention_days: int = MEDIA_RETENTION_DAYS) -> int:
+    """Deletes uploaded audio/video files older than retention_days while keeping recipe JSON intact."""
+    if retention_days <= 0:
+        return 0
+    cutoff = time.time() - (retention_days * 86400)
+    removed = 0
+    for media_file in AUDIO_DIR.iterdir():
+        if media_file.is_file() and media_file.stat().st_mtime < cutoff:
+            media_file.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+_prune_expired_media()
 
 
 def _recipe_path(recipe_id: str) -> Path:
@@ -525,7 +548,15 @@ async def create_recipe(
         audio_key = f"uploads/{recipe_id}.mp4"
         _update_meta(recipe_id, {"youtubeUrl": yt_clean})
     elif media is not None and media.filename:
-        ext = Path(media.filename).suffix.lower() or ".mp4"
+        ext = Path(media.filename).suffix.lower()
+        if ext not in ALLOWED_MEDIA_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unsupported format '{ext or 'unknown'}'. "
+                    "Use M4A, MP3, WAV, FLAC, OGG, WebM, MP4, or MOV."
+                ),
+            )
         saved_name = f"{recipe_id}{ext}"
         media_path = AUDIO_DIR / saved_name
         await _save_upload_chunked(media, media_path)

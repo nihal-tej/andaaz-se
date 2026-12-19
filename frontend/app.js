@@ -752,7 +752,7 @@ el("youtube-form").addEventListener("submit", (e) => {
 
 el("media-input").addEventListener("change", (e) => {
   el("media-name").textContent =
-    e.target.files[0]?.name || "Supports MP4, MOV, WebM, MKV, M4A, MP3, WAV";
+    e.target.files[0]?.name || "Supports M4A, MP3, WAV, FLAC, OGG, WebM, MP4, MOV";
 });
 
 el("json-input").addEventListener("change", (e) => {
