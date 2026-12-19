@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Andaaz Se — Grounded Family Recipes</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Andaaz Se</h1>
+      <p>Spoken family &amp; YouTube recipes (English, Hindi, Telugu) — every line traced to audio, every gap a question.</p>
+    </div>
+    <span id="model-badge" class="pill pill-muted">Connecting...</span>
+  </header>
+
+  <main class="container">
+    <section class="card upload-card">
+      <h2>Paste a YouTube Recipe Link</h2>
+
+      <div class="lang-row">
+        <label for="language-select"><strong>Spoken Language:</strong></label>
+        <select id="language-select">
+          <option value="auto" selected>Auto-detect (English / Hindi / Telugu)</option>
+          <option value="en">English</option>
+          <option value="hi">Hindi (हिन्दी)</option>
+          <option value="te">Telugu (తెలుగు)</option>
+        </select>
+      </div>
+
+      <form id="youtube-form" class="yt-bar">
+        <input
+          type="text"
+          id="youtube-input"
+          placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
+          required
+        />
+        <button type="submit" id="yt-btn" class="btn btn-primary">Get Recipe</button>
+      </form>
+
+      <div class="divider"><span>or upload a recipe audio / video clip</span></div>
+
+      <form id="upload-form">
+        <label class="file-box primary-file-box">
+          <span class="file-label">Audio or Video Clip (max 200 MB)</span>
+          <input
+            type="file"
+            id="media-input"
+            accept="audio/*,video/*,.mp4,.mov,.mkv,.webm,.m4v,.m4a,.mp3,.wav"
+          />
+          <small id="media-name">Supports MP4, MOV, WebM, MKV, M4A, MP3, WAV</small>
+        </label>
+
+        <details class="optional-json">
+          <summary>Optional: Upload Transcribe JSON file</summary>
+          <label class="file-box optional-file-box">
+            <span class="file-label">Amazon Transcribe JSON (optional)</span>
+            <input type="file" id="json-input" accept=".json,application/json" />
+            <small id="json-name">Skip local Whisper by attaching a pre-generated Transcribe JSON</small>
+          </label>
+        </details>
+
+        <div class="actions">
+          <button type="submit" id="submit-btn" class="btn btn-primary">Extract Recipe</button>
+          <button type="button" id="demo-btn" class="btn btn-secondary">Run Demo (Gajar ka Halwa)</button>
+        </div>
+      </form>
+
+      <div id="status-banner" class="status-banner hidden"></div>
+    </section>
+
+    <section id="history-section" class="history-bar hidden">
+      <span class="history-label">Recent:</span>
+      <div id="history-list" class="history-list"></div>
+    </section>
+
+    <section id="recipe-section" class="hidden">
+      <div id="audio-bar" class="card audio-bar hidden">
+        <div class="audio-meta">
+          <strong id="media-title">Original Media</strong>
+          <span id="audio-jump-label" class="muted">Tap Play on any ingredient or step to jump</span>
+        </div>
+        <audio id="recipe-audio" controls preload="metadata" class="hidden"></audio>
+        <video id="recipe-video" controls playsinline preload="metadata" class="hidden"></video>
+      </div>
+
+      <div class="card recipe-header">
+        <div>
+          <h2 id="recipe-title">Recipe</h2>
+          <div id="source-meta" class="source-meta hidden"></div>
+          <div id="recipe-stats" class="stats-row"></div>
+        </div>
+        <span id="recipe-status" class="pill"></span>
+      </div>
+
+      <div id="not-recipe-box" class="card not-recipe-box hidden">
+        <h3>Not a Recipe Video</h3>
+        <p id="not-recipe-text">This does not appear to be a recipe video or audio. Please upload a recipe video.</p>
+      </div>
+
+      <div id="error-box" class="card error-box hidden"></div>
+
+      <div id="questions-card" class="card questions-card hidden">
+        <h3>Questions for the Cook</h3>
+        <p class="muted">Answer any vague or unclear item below — it updates the recipe immediately.</p>
+        <div id="questions-list"></div>
+      </div>
+
+      <div id="recipe-columns" class="two-col">
+        <section class="card">
+          <h3>Ingredients</h3>
+          <ul id="ingredients-list" class="item-list"></ul>
+        </section>
+
+        <section class="card">
+          <h3>Steps</h3>
+          <ol id="steps-list" class="step-list"></ol>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

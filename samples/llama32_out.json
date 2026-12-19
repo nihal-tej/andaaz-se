@@ -1,0 +1,157 @@
+{
+  "recipeId": "local-run",
+  "status": "NEEDS_ANSWERS",
+  "title": "Dadi Ka Gajar Ka Halwa",
+  "audioKey": "audio/local-run.m4a",
+  "ingredients": [
+    {
+      "name": "Ghee",
+      "quantity": null,
+      "heardAs": "ghee",
+      "segmentId": 0,
+      "start": "2.4",
+      "state": "UNCLEAR"
+    },
+    {
+      "name": "Doodh",
+      "quantity": null,
+      "heardAs": "doodh",
+      "segmentId": 2,
+      "start": "17.0",
+      "state": "UNCLEAR"
+    },
+    {
+      "name": "Elaichi powder",
+      "quantity": null,
+      "heardAs": "elaichi powder",
+      "segmentId": 3,
+      "start": "24.0",
+      "state": "UNCLEAR"
+    },
+    {
+      "name": "Sugar",
+      "quantity": null,
+      "heardAs": "sugar",
+      "segmentId": 3,
+      "start": "24.0",
+      "state": "UNCLEAR"
+    }
+  ],
+  "steps": [
+    {
+      "text": "Heat some ghee in a pan.",
+      "quote": "thoda sa ghee daalo",
+      "segmentId": 0,
+      "start": "2.4",
+      "state": "UNCLEAR",
+      "cue": null
+    },
+    {
+      "text": "Add a little ghee to the kadhai.",
+      "quote": "thoda sa ghee daalo",
+      "segmentId": 0,
+      "start": "2.4",
+      "state": "UNCLEAR",
+      "cue": null
+    },
+    {
+      "text": "Add 1 kg grated carrots and cook until they turn bright orange.",
+      "quote": "ek kilo grated carrots daal ke bhuno",
+      "segmentId": 1,
+      "start": "9.1",
+      "state": "HEARD",
+      "cue": null
+    },
+    {
+      "text": "Add grated carrots and cook until the color is bright orange.",
+      "quote": "ek kilo grated carrots daal ke bhuno jab tak colour bright orange ho jaye",
+      "segmentId": 1,
+      "start": "9.1",
+      "state": "HEARD",
+      "cue": null
+    },
+    {
+      "text": "Add 2 cups of milk and cook on low heat.",
+      "quote": "do cup doodh daalo",
+      "segmentId": 2,
+      "start": "17.0",
+      "state": "HEARD",
+      "cue": null
+    },
+    {
+      "text": "Add a pinch of elaichi powder and sugar to taste.",
+      "quote": "koncham elaichi powder aur sugar swaad anusar daal dena",
+      "segmentId": 3,
+      "start": "24.0",
+      "state": "UNCLEAR",
+      "cue": null
+    },
+    {
+      "text": "Add a little cardamom powder and sugar to taste.",
+      "quote": "koncham elaichi powder aur sugar swaad anusar daal dena",
+      "segmentId": 3,
+      "start": "24.0",
+      "state": "UNCLEAR",
+      "cue": null
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "text": "How much Ghee should be used?",
+      "answer": null,
+      "targetType": "ingredient",
+      "targetIndex": 0
+    },
+    {
+      "id": "q2",
+      "text": "How much Doodh is needed? (The exact amount wasn't clearly stated.)",
+      "answer": null,
+      "targetType": "ingredient",
+      "targetIndex": 1
+    },
+    {
+      "id": "q3",
+      "text": "Audio was unclear for Elaichi powder ('elaichi powder'). Please replay and confirm the exact amount.",
+      "answer": null,
+      "targetType": "ingredient",
+      "targetIndex": 2
+    },
+    {
+      "id": "q4",
+      "text": "How much Sugar should be used?",
+      "answer": null,
+      "targetType": "ingredient",
+      "targetIndex": 3
+    },
+    {
+      "id": "q5",
+      "text": "For step 1, can you clarify 'thoda sa ghee daalo' (how long or how much)?",
+      "answer": null,
+      "targetType": "step",
+      "targetIndex": 0
+    },
+    {
+      "id": "q6",
+      "text": "In step 4 ('Add a pinch of elaichi powder and sugar to taste.'), the exact timing or amount (1, pinch) wasn't in the audio. What should it be?",
+      "answer": null,
+      "targetType": "step",
+      "targetIndex": 5
+    },
+    {
+      "id": "q7",
+      "text": "For step 4, can you clarify 'koncham elaichi powder aur sugar swaad anusar daal dena' (how long or how much)?",
+      "answer": null,
+      "targetType": "step",
+      "targetIndex": 6
+    },
+    {
+      "id": "q8",
+      "text": "We couldn't verify 'Carrots' in the audio. Could you confirm if it belongs in the recipe?",
+      "answer": null,
+      "targetType": null,
+      "targetIndex": null
+    }
+  ],
+  "errorMessage": null
+}
