@@ -701,3 +701,28 @@ def test_boto3_fallback_joins_multiple_text_blocks(monkeypatch):
     draft = extract_mod._extract_with_boto3_fallback("prompt", "fake-model", "ap-south-1")
     assert draft.title == "Dal"
     assert draft.isCookingAudio is True
+
+
+def test_null_and_string_segment_id_do_not_crash_draft_validation():
+    data = _make_transcribe([
+        {"id": 0, "start_time": "1.0", "end_time": "4.0", "transcript": "Add 1 cup rice and boil"},
+    ])
+    draft = DraftRecipe.model_validate({
+        "title": "Rice",
+        "ingredients": [
+            {"name": "salt", "quantity": None, "heardAs": "salt", "segmentId": None},
+            {"name": "rice", "quantity": "1 cup", "heardAs": "1 cup rice", "segmentId": "[segmentId=0]"},
+        ],
+        "steps": [
+            {"text": "Boil the rice.", "quote": "boil", "segmentId": None},
+        ],
+    })
+    assert draft.ingredients[0].segmentId is None
+    assert draft.ingredients[1].segmentId == 0
+    assert draft.steps[0].segmentId is None
+
+    res = verify_draft(draft, parse_transcribe_json(data), "null-seg", "audio/null-seg.m4a")
+    assert len(res.recipe.ingredients) == 1
+    assert res.recipe.ingredients[0].name == "rice"
+    assert len(res.rejected) == 2
+    assert all("missing or null" in r.reason for r in res.rejected)

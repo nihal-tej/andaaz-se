@@ -167,6 +167,7 @@ class TranscriptSegment:
     end_time: str
     transcript: str
     word_confidences: list[tuple[str, float]] = field(default_factory=list)
+    visual_note: str = ""
 
 
 @dataclass
@@ -382,6 +383,7 @@ def parse_transcribe_json(transcribe_data: dict[str, Any]) -> list[TranscriptSeg
                 end_time=end_str,
                 transcript=text,
                 word_confidences=word_confs,
+                visual_note=str(seg.get("visual_note") or "").strip(),
             )
         )
 
@@ -804,13 +806,18 @@ def verify_draft(
             stats.rejected_items += 1
             continue
 
-        seg = segments_by_id.get(item.segmentId)
+        seg = segments_by_id.get(item.segmentId) if item.segmentId is not None else None
         if seg is None:
+            reason = (
+                "segmentId is missing or null"
+                if item.segmentId is None
+                else f"segmentId {item.segmentId} does not exist in transcript"
+            )
             rejected.append(
                 RejectedItem(
                     item_type="ingredient",
                     raw_item=item.model_dump(),
-                    reason=f"segmentId {item.segmentId} does not exist in transcript",
+                    reason=reason,
                 )
             )
             stats.rejected_items += 1
@@ -918,13 +925,18 @@ def verify_draft(
             stats.rejected_items += 1
             continue
 
-        seg = segments_by_id.get(step.segmentId)
+        seg = segments_by_id.get(step.segmentId) if step.segmentId is not None else None
         if seg is None:
+            reason = (
+                "segmentId is missing or null"
+                if step.segmentId is None
+                else f"segmentId {step.segmentId} does not exist in transcript"
+            )
             rejected.append(
                 RejectedItem(
                     item_type="step",
                     raw_item=step.model_dump(),
-                    reason=f"segmentId {step.segmentId} does not exist in transcript",
+                    reason=reason,
                 )
             )
             stats.rejected_items += 1

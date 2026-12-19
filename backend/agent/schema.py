@@ -52,6 +52,21 @@ def _coerce_list(value: Any) -> Any:
     return value
 
 
+def _coerce_optional_int(value: Any) -> Optional[int]:
+    """Safely coerces LLM segmentId values (e.g. null, '2', '[segmentId=2]') without crashing validation."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    text = _clean_text(value)
+    if text.lower() in _NULL_STRINGS:
+        return None
+    match = re.search(r"-?\d+", text)
+    return int(match.group(0)) if match else None
+
+
 def _coerce_start_str(value: Any) -> str:
     """Normalizes timestamps to a clean string so DynamoDB never sees a Python float."""
     if isinstance(value, Decimal):
@@ -99,8 +114,9 @@ class DraftIngredient(BaseModel):
     heardAs: str = Field(
         description="Shortest exact verbatim phrase from the segment mentioning this ingredient in the original language."
     )
-    segmentId: int = Field(
-        description="Exact integer ID of the audio_segment containing this quote."
+    segmentId: Optional[int] = Field(
+        default=None,
+        description="Exact integer ID of the audio_segment containing this quote.",
     )
 
     @field_validator("name", "heardAs", mode="before")
@@ -113,6 +129,11 @@ class DraftIngredient(BaseModel):
     def _normalize_quantity(cls, v: Any) -> Optional[str]:
         return _clean_optional_text(v)
 
+    @field_validator("segmentId", mode="before")
+    @classmethod
+    def _normalize_segment_id(cls, v: Any) -> Optional[int]:
+        return _coerce_optional_int(v)
+
 
 class DraftStep(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -121,8 +142,9 @@ class DraftStep(BaseModel):
     quote: str = Field(
         description="Exact verbatim quote from the transcript segment supporting this step in the original language."
     )
-    segmentId: int = Field(
-        description="Exact integer ID of the audio_segment containing this quote."
+    segmentId: Optional[int] = Field(
+        default=None,
+        description="Exact integer ID of the audio_segment containing this quote.",
     )
     cue: Optional[str] = Field(
         default=None,
@@ -138,6 +160,11 @@ class DraftStep(BaseModel):
     @classmethod
     def _normalize_cue(cls, v: Any) -> Optional[str]:
         return _clean_optional_text(v)
+
+    @field_validator("segmentId", mode="before")
+    @classmethod
+    def _normalize_segment_id(cls, v: Any) -> Optional[int]:
+        return _coerce_optional_int(v)
 
 
 class DraftQuestion(BaseModel):
@@ -192,6 +219,27 @@ class DraftRecipe(BaseModel):
 # Verified models persisted in DynamoDB and returned by GET /recipes/{id}
 # ---------------------------------------------------------------------------
 
+class VisualEvidence(BaseModel):
+    """Grounded visual/gesture observation linked to an extracted video frame."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    frameTime: str
+    gesture: Optional[str] = None
+    observation: Optional[str] = None
+    frameUrl: Optional[str] = None
+
+    @field_validator("frameTime", mode="before")
+    @classmethod
+    def _normalize_frame_time(cls, v: Any) -> str:
+        return _coerce_start_str(v)
+
+    @field_validator("gesture", "observation", "frameUrl", mode="before")
+    @classmethod
+    def _normalize_optional(cls, v: Any) -> Optional[str]:
+        return _clean_optional_text(v)
+
+
 class Ingredient(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -201,6 +249,7 @@ class Ingredient(BaseModel):
     segmentId: int = Field(ge=0)
     start: str  # Stored as string to avoid DynamoDB float serialization issues
     state: ItemState = "HEARD"
+    visualEvidence: Optional[VisualEvidence] = None
 
     @field_validator("name", "heardAs", mode="before")
     @classmethod
@@ -227,6 +276,7 @@ class Step(BaseModel):
     start: str
     state: ItemState = "HEARD"
     cue: Optional[str] = None
+    visualEvidence: Optional[VisualEvidence] = None
 
     @field_validator("text", "quote", mode="before")
     @classmethod

@@ -1,12 +1,21 @@
-const API_BASE = "";
-
+let currentPage = "discover";
+let lastListPage = "discover";
 let currentRecipeId = null;
 let currentHasAudio = false;
 let currentMediaType = null;
 let currentYoutubeUrl = null;
+let currentRecipeLanguage = null;
+let currentStatusFilter = "ALL";
 let pollTimer = null;
+let searchDebounce = null;
+let activeRecorder = null;
+let activeRecordBtn = null;
+let activeStream = null;
 
 const el = (id) => document.getElementById(id);
+
+const MIC_ICON = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`;
+const SPEAKER_ICON = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -37,6 +46,16 @@ function stateLabel(state) {
   return "Heard";
 }
 
+function initialsFor(title) {
+  const words = String(title || "R")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!words.length) return "R";
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
+
 function showToast(msg) {
   const t = el("toast");
   t.textContent = msg;
@@ -58,7 +77,197 @@ function setBanner(msg) {
 function setBusy(busy) {
   el("yt-btn").disabled = busy;
   el("submit-btn").disabled = busy;
-  el("demo-btn").disabled = busy;
+}
+
+function stopMedia() {
+  const audioEl = el("recipe-audio");
+  const videoEl = el("recipe-video");
+  audioEl.pause();
+  videoEl.pause();
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+}
+
+const SPEECH_LANG_MAP = {
+  en: "en-IN",
+  hi: "hi-IN",
+  te: "te-IN",
+};
+
+function preferredQaLang() {
+  const selected = el("qa-language-select")?.value || "auto";
+  if (selected !== "auto") return selected;
+  return currentRecipeLanguage || "en";
+}
+
+function speakText(text, langCode = null) {
+  if (!window.speechSynthesis || !text) {
+    showToast("Speech playback is not supported in this browser.");
+    return;
+  }
+  window.speechSynthesis.cancel();
+  const code = langCode || preferredQaLang();
+  const targetLocale = SPEECH_LANG_MAP[code] || "en-IN";
+  const utter = new SpeechSynthesisUtterance(text);
+  utter.lang = targetLocale;
+  const voices = window.speechSynthesis.getVoices();
+  const match =
+    voices.find((v) => v.lang.toLowerCase() === targetLocale.toLowerCase()) ||
+    voices.find((v) => v.lang.toLowerCase().startsWith(code));
+  if (match) utter.voice = match;
+  window.speechSynthesis.speak(utter);
+}
+
+window.speakQuestion = function (btn) {
+  speakText(btn.dataset.text || "");
+};
+
+window.readAllQuestions = function () {
+  const buttons = Array.from(document.querySelectorAll("#questions-list .btn-speak-q"));
+  if (!buttons.length) {
+    showToast("All questions are already answered.");
+    return;
+  }
+  const combined = buttons.map((b, i) => `Question ${i + 1}: ${b.dataset.text}`).join(". ");
+  speakText(combined);
+};
+
+async function transcribeBlob(blob, language) {
+  const ext = blob.type.includes("mp4") ? "mp4" : blob.type.includes("ogg") ? "ogg" : "webm";
+  const fd = new FormData();
+  fd.append("audio", blob, `voice.${ext}`);
+  fd.append("language", language || "auto");
+  const res = await fetch("/api/transcribe", { method: "POST", body: fd });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || "Voice transcription failed.");
+  }
+  return data;
+}
+
+async function toggleVoiceRecording(btn, language, onTranscript) {
+  // Second click stops the current recording
+  if (activeRecorder && activeRecorder.state === "recording") {
+    const wasSameBtn = activeRecordBtn === btn;
+    activeRecorder.stop();
+    if (wasSameBtn) return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+    showToast("Microphone recording is not supported in this browser.");
+    return;
+  }
+
+  try {
+    activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    showToast("Microphone access denied.");
+    return;
+  }
+
+  const chunks = [];
+  const recorder = new MediaRecorder(activeStream);
+  activeRecorder = recorder;
+  activeRecordBtn = btn;
+  btn.classList.add("is-recording");
+  btn.setAttribute("aria-pressed", "true");
+  showToast("Listening... tap mic again to stop.");
+
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+
+  recorder.onstop = async () => {
+    btn.classList.remove("is-recording");
+    btn.removeAttribute("aria-pressed");
+    if (activeStream) {
+      activeStream.getTracks().forEach((t) => t.stop());
+      activeStream = null;
+    }
+    activeRecorder = null;
+    activeRecordBtn = null;
+
+    if (!chunks.length) return;
+    const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+    showToast("Transcribing with Whisper...");
+    btn.disabled = true;
+    try {
+      const result = await transcribeBlob(blob, language);
+      const text = (result.text || "").trim();
+      if (!text) {
+        showToast("No speech detected. Try again.");
+        return;
+      }
+      onTranscript(text, result);
+    } catch (err) {
+      showToast(err.message || "Could not transcribe voice clip.");
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  recorder.start();
+}
+
+window.recordQuestionAnswer = function (btn) {
+  const form = btn.closest("form");
+  const input = form?.querySelector("input[name='answer']");
+  if (!input) return;
+  // Use auto language detection so user can answer in same or another supported language (EN/HI/TE)
+  toggleVoiceRecording(btn, "auto", (text, result) => {
+    input.value = text;
+    input.focus();
+    const label = result.languageLabel ? ` (${result.languageLabel})` : "";
+    showToast(`Filled answer${label}. Review and tap Save.`);
+  });
+};
+
+function switchPage(page) {
+  currentPage = page;
+  el("nav-discover").classList.toggle("active", page === "discover");
+  el("nav-add").classList.toggle("active", page === "add");
+
+  el("discover-page").classList.toggle("hidden", page !== "discover");
+  el("add-page").classList.toggle("hidden", page !== "add");
+
+  if (page === "discover") {
+    lastListPage = "discover";
+    el("recipe-section").classList.add("hidden");
+    stopMedia();
+    loadCuratedRecipes();
+  } else if (page === "add") {
+    lastListPage = "add";
+    el("recipe-section").classList.add("hidden");
+    loadHistory();
+  }
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function backFromDetail() {
+  clearTimeout(pollTimer);
+  stopMedia();
+  switchPage(lastListPage || "discover");
+}
+
+window.switchPage = switchPage;
+window.backFromDetail = backFromDetail;
+
+function renderVisualEvidence(ev, label) {
+  if (!ev) return "";
+  const thumb = ev.frameUrl
+    ? `<img class="frame-thumb" src="${escapeHtml(ev.frameUrl)}" alt="${escapeHtml(label)}"
+            loading="lazy"
+            data-start="${escapeHtml(ev.frameTime)}"
+            data-label="${escapeHtml(label)}"
+            onclick="jumpAudio(this.dataset.start, this.dataset.label)" />`
+    : "";
+  const notes = [];
+  if (ev.gesture) notes.push(`<strong>Gesture:</strong> ${escapeHtml(ev.gesture)}`);
+  if (ev.observation) notes.push(`<strong>Seen:</strong> ${escapeHtml(ev.observation)}`);
+  if (!thumb && !notes.length) return "";
+  const textHtml = notes.length
+    ? `<div class="visual-notes">${notes.join(" &middot; ")} <span class="muted">(${formatTime(ev.frameTime)})</span></div>`
+    : `<div class="visual-notes muted">Frame at ${formatTime(ev.frameTime)}</div>`;
+  return `<div class="visual-evidence">${thumb}${textHtml}</div>`;
 }
 
 function jumpAudio(startStr, label) {
@@ -84,9 +293,11 @@ function jumpAudio(startStr, label) {
   }
 }
 
+window.jumpAudio = jumpAudio;
+
 async function checkHealth() {
   try {
-    const res = await fetch(`${API_BASE}/api/health`);
+    const res = await fetch("/api/health");
     const data = await res.json();
     el("model-badge").textContent = `${data.provider} • ${data.model}`;
   } catch {
@@ -94,9 +305,73 @@ async function checkHealth() {
   }
 }
 
+async function loadCuratedRecipes() {
+  const q = el("search-input").value.trim();
+  const lang = el("filter-language").value;
+  el("clear-search-btn").classList.toggle("hidden", !q);
+
+  const params = new URLSearchParams({ curated_only: "true" });
+  if (q) params.set("q", q);
+  if (lang && lang !== "all") params.set("language", lang);
+  if (currentStatusFilter && currentStatusFilter !== "ALL") {
+    params.set("status", currentStatusFilter);
+  }
+
+  try {
+    const res = await fetch(`/api/recipes?${params.toString()}`);
+    const items = await res.json();
+    const grid = el("curated-grid");
+    const empty = el("discover-empty");
+    const count = el("results-count");
+
+    count.textContent = q
+      ? `${items.length} curated recipe${items.length === 1 ? "" : "s"} for “${q}”`
+      : `${items.length} curated recipe${items.length === 1 ? "" : "s"}`;
+
+    if (!items.length) {
+      grid.innerHTML = "";
+      empty.classList.remove("hidden");
+      return;
+    }
+
+    empty.classList.add("hidden");
+    grid.innerHTML = items
+      .map((r) => {
+        const cover = r.thumbnailUrl
+          ? `<img src="${escapeHtml(r.thumbnailUrl)}" alt="${escapeHtml(r.title)}" loading="lazy" />`
+          : `<span class="cover-fallback">${escapeHtml(initialsFor(r.title))}</span>`;
+        const preview = r.previewIngredients && r.previewIngredients.length
+          ? `Includes ${r.previewIngredients.map(escapeHtml).join(", ")}`
+          : "Tap to view ingredients and cooking steps.";
+        const statusText = r.status.replace(/_/g, " ");
+        const langBadge = r.languageLabel
+          ? `<span class="pill pill-muted">${escapeHtml(r.languageLabel)}</span>`
+          : "";
+        return `
+          <article class="curated-card" data-id="${escapeHtml(r.recipeId)}" onclick="selectRecipe(this.dataset.id, 'discover')">
+            <div class="curated-cover">
+              ${cover}
+              <span class="pill pill-${escapeHtml(r.status)} cover-badge">${escapeHtml(statusText)}</span>
+            </div>
+            <div class="curated-body">
+              <h3 class="curated-title">${escapeHtml(r.title)}</h3>
+              <p class="curated-preview">${preview}</p>
+              <div class="curated-meta">
+                <span>${r.ingredientCount} ingredients &middot; ${r.stepCount} steps</span>
+                ${langBadge}
+              </div>
+            </div>
+          </article>`;
+      })
+      .join("");
+  } catch {
+    el("results-count").textContent = "Could not load recipes.";
+  }
+}
+
 async function loadHistory() {
   try {
-    const res = await fetch(`${API_BASE}/api/recipes`);
+    const res = await fetch("/api/recipes");
     const items = await res.json();
     const sec = el("history-section");
     const list = el("history-list");
@@ -110,7 +385,7 @@ async function loadHistory() {
         (r) => `
         <button class="history-chip ${r.recipeId === currentRecipeId ? "active" : ""}"
                 data-id="${escapeHtml(r.recipeId)}"
-                onclick="selectRecipe(this.dataset.id)">
+                onclick="selectRecipe(this.dataset.id, 'add')">
           ${escapeHtml(r.title)}
         </button>`
       )
@@ -118,29 +393,39 @@ async function loadHistory() {
   } catch {}
 }
 
-window.selectRecipe = async function (recipeId) {
+window.selectRecipe = async function (recipeId, fromPage = "discover") {
   clearTimeout(pollTimer);
+  lastListPage = fromPage;
   currentRecipeId = recipeId;
+  if (fromPage === "discover") {
+    el("discover-page").classList.add("hidden");
+    el("add-page").classList.add("hidden");
+  }
   await fetchAndRender(recipeId);
-  loadHistory();
+  if (fromPage === "add") loadHistory();
+  window.scrollTo({ top: 0, behavior: "smooth" });
 };
 
 async function fetchAndRender(recipeId) {
   clearTimeout(pollTimer);
-  const res = await fetch(`${API_BASE}/api/recipes/${recipeId}`);
+  const res = await fetch(`/api/recipes/${recipeId}`);
   if (!res.ok) return;
   const recipe = await res.json();
   if (recipeId !== currentRecipeId) return;
   renderRecipe(recipe);
 
   if (recipe.status === "UPLOADING") {
-    setBanner("Downloading audio from YouTube...");
+    setBanner("Downloading video/audio from YouTube...");
     pollTimer = setTimeout(() => fetchAndRender(recipeId), 1500);
   } else if (recipe.status === "TRANSCRIBING") {
     setBanner("Transcribing audio locally with Whisper (EN / HI / TE)...");
     pollTimer = setTimeout(() => fetchAndRender(recipeId), 1500);
   } else if (recipe.status === "EXTRACTING") {
-    setBanner("Extracting & verifying recipe with Ollama...");
+    const msg =
+      recipe.title && recipe.title.toLowerCase().includes("video frames")
+        ? "Analyzing video keyframes & gestures..."
+        : "Extracting & verifying recipe...";
+    setBanner(msg);
     pollTimer = setTimeout(() => fetchAndRender(recipeId), 1500);
   } else {
     setBanner("");
@@ -156,6 +441,10 @@ function renderRecipe(recipe) {
   el("recipe-title").textContent = recipe.title;
 
   currentYoutubeUrl = recipe.youtubeUrl || null;
+  currentRecipeLanguage = recipe.language || null;
+  if (el("qa-language-select") && currentRecipeLanguage && !el("qa-language-select").dataset.userChanged) {
+    el("qa-language-select").value = currentRecipeLanguage;
+  }
   const srcMeta = el("source-meta");
   if (currentYoutubeUrl) {
     const label = recipe.sourceTitle || currentYoutubeUrl;
@@ -178,7 +467,7 @@ function renderRecipe(recipe) {
 
   if (currentHasAudio && !recipe.notRecipe) {
     audioBar.classList.remove("hidden");
-    const targetSrc = `${API_BASE}${recipe.audioUrl}`;
+    const targetSrc = recipe.audioUrl;
 
     if (currentMediaType === "video") {
       audioBar.classList.add("is-video");
@@ -276,9 +565,17 @@ function renderRecipe(recipe) {
         }
         return `
           <div class="question-item">
-            <div><strong>${escapeHtml(q.text)}</strong></div>
+            <div class="question-row-top">
+              <div><strong>${escapeHtml(q.text)}</strong></div>
+              <button type="button" class="btn btn-icon btn-speak-q"
+                      data-text="${escapeHtml(q.text)}"
+                      title="Listen to question"
+                      aria-label="Listen to question"
+                      onclick="speakQuestion(this)">${SPEAKER_ICON}</button>
+            </div>
             <form class="question-form" data-qid="${escapeHtml(q.id)}" onsubmit="submitAnswer(event, this.dataset.qid)">
-              <input type="text" name="answer" placeholder="Type cook's answer (e.g. 2 tbsp)" required />
+              <input type="text" name="answer" placeholder="Type or speak cook's answer (EN / HI / TE)" required />
+              <button type="button" class="btn btn-icon" title="Answer by voice" aria-label="Answer by voice" onclick="recordQuestionAnswer(this)">${MIC_ICON}</button>
               <button type="submit" class="btn btn-primary">Save</button>
             </form>
           </div>`;
@@ -311,12 +608,13 @@ function renderRecipe(recipe) {
               <button type="button" class="btn-play"
                       data-start="${escapeHtml(ing.start)}"
                       data-label="${escapeHtml(ing.name)}"
-                      onclick="handlePlay(this.dataset.start, this.dataset.label)">
+                      onclick="jumpAudio(this.dataset.start, this.dataset.label)">
                 &#9654; ${formatTime(ing.start)}
               </button>
               ${youtubeTimeLink(ing.start)}
             </span>
           </div>
+          ${renderVisualEvidence(ing.visualEvidence, ing.name)}
         </li>`
         )
         .join("")
@@ -339,19 +637,18 @@ function renderRecipe(recipe) {
               <button type="button" class="btn-play"
                       data-start="${escapeHtml(st.start)}"
                       data-label="Step ${idx + 1}"
-                      onclick="handlePlay(this.dataset.start, this.dataset.label)">
+                      onclick="jumpAudio(this.dataset.start, this.dataset.label)">
                 &#9654; Hear it (${formatTime(st.start)})
               </button>
               ${youtubeTimeLink(st.start)}
             </span>
           </div>
+          ${renderVisualEvidence(st.visualEvidence, `Step ${idx + 1}`)}
         </li>`
         )
         .join("")
     : `<li class="muted">No steps extracted yet.</li>`;
 }
-
-window.handlePlay = (startStr, label) => jumpAudio(startStr, label);
 
 window.submitAnswer = async function (event, questionId) {
   event.preventDefault();
@@ -359,7 +656,7 @@ window.submitAnswer = async function (event, questionId) {
   const answer = input.value.trim();
   if (!answer || !currentRecipeId) return;
 
-  const res = await fetch(`${API_BASE}/api/recipes/${currentRecipeId}/answers`, {
+  const res = await fetch(`/api/recipes/${currentRecipeId}/answers`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ questionId, answer }),
@@ -380,24 +677,68 @@ async function startJob(formData, initialMsg) {
   setBanner(initialMsg);
 
   try {
-    const res = await fetch(`${API_BASE}/api/recipes`, { method: "POST", body: formData });
+    const res = await fetch("/api/recipes", { method: "POST", body: formData });
     const data = await res.json();
     if (!res.ok) {
       setBanner("");
       showToast(data.detail || "Request failed.");
       return;
     }
+    lastListPage = "add";
     currentRecipeId = data.recipeId;
     renderRecipe(data);
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => fetchAndRender(currentRecipeId), 1500);
   } catch {
     setBanner("");
-    showToast("Could not reach local FastAPI server.");
+    showToast("Could not reach the server.");
   } finally {
     setBusy(false);
   }
 }
+
+el("search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  clearTimeout(searchDebounce);
+  loadCuratedRecipes();
+});
+
+el("search-input").addEventListener("input", () => {
+  clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(loadCuratedRecipes, 180);
+});
+
+el("clear-search-btn").addEventListener("click", () => {
+  el("search-input").value = "";
+  loadCuratedRecipes();
+});
+
+el("voice-search-btn").addEventListener("click", (e) => {
+  const btn = e.currentTarget;
+  const langFilter = el("filter-language").value;
+  const lang = langFilter && langFilter !== "all" ? langFilter : "auto";
+  toggleVoiceRecording(btn, lang, (text) => {
+    el("search-input").value = text;
+    loadCuratedRecipes();
+    showToast(`Searching for “${text}”`);
+  });
+});
+
+el("qa-language-select").addEventListener("change", (e) => {
+  e.target.dataset.userChanged = "1";
+});
+
+el("filter-language").addEventListener("change", loadCuratedRecipes);
+
+el("status-filters").addEventListener("click", (e) => {
+  const btn = e.target.closest(".filter-chip");
+  if (!btn) return;
+  currentStatusFilter = btn.dataset.status || "ALL";
+  document.querySelectorAll("#status-filters .filter-chip").forEach((c) => {
+    c.classList.toggle("active", c === btn);
+  });
+  loadCuratedRecipes();
+});
 
 el("youtube-form").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -406,13 +747,14 @@ el("youtube-form").addEventListener("submit", (e) => {
   const fd = new FormData();
   fd.append("youtube_url", url);
   fd.append("language", el("language-select").value);
-  startJob(fd, "Downloading audio from YouTube...");
+  startJob(fd, "Downloading video/audio from YouTube...");
 });
 
 el("media-input").addEventListener("change", (e) => {
   el("media-name").textContent =
     e.target.files[0]?.name || "Supports MP4, MOV, WebM, MKV, M4A, MP3, WAV";
 });
+
 el("json-input").addEventListener("change", (e) => {
   el("json-name").textContent =
     e.target.files[0]?.name || "Skip local Whisper by attaching a pre-generated Transcribe JSON";
@@ -433,11 +775,5 @@ el("upload-form").addEventListener("submit", (e) => {
   startJob(fd, "Uploading and starting pipeline...");
 });
 
-el("demo-btn").addEventListener("click", () => {
-  const fd = new FormData();
-  fd.append("use_demo", "true");
-  startJob(fd, "Running demo recipe with Ollama...");
-});
-
 checkHealth();
-loadHistory();
+loadCuratedRecipes();

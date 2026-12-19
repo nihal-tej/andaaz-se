@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-MAX_DURATION_SEC = float(os.environ.get("MAX_DURATION_SEC", "900"))  # 15 minutes
+MAX_DURATION_SEC = float(os.environ.get("MAX_DURATION_SEC", "300"))  # 5 minutes
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "en": "English",
@@ -96,6 +96,8 @@ def _run_whisper_cli(
         str(wav_path),
         "-l",
         lang,
+        "-mc",
+        "0",
         "-ojf",
         "-of",
         str(out_prefix),

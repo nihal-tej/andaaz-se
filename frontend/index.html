@@ -3,79 +3,151 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Andaaz Se — Grounded Family Recipes</title>
+  <title>Andaaz Se — Curated Family Recipes</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
+    <div class="brand" onclick="switchPage('discover')" role="button" tabindex="0">
       <h1>Andaaz Se</h1>
-      <p>Spoken family &amp; YouTube recipes (English, Hindi, Telugu) — every line traced to audio, every gap a question.</p>
+      <p>Curated spoken &amp; video recipes — grounded to audio, verified with visual cues.</p>
     </div>
-    <span id="model-badge" class="pill pill-muted">Connecting...</span>
+
+    <div class="topbar-right">
+      <nav class="page-nav" aria-label="Primary navigation">
+        <button type="button" id="nav-discover" class="nav-tab active" onclick="switchPage('discover')">
+          Recipes
+        </button>
+        <button type="button" id="nav-add" class="nav-tab" onclick="switchPage('add')">
+          + Add Recipe
+        </button>
+      </nav>
+      <span id="model-badge" class="pill pill-muted">Connecting...</span>
+    </div>
   </header>
 
   <main class="container">
-    <section class="card upload-card">
-      <h2>Paste a YouTube Recipe Link</h2>
+    <!-- ==================== PAGE 1: CURATED SEARCH ==================== -->
+    <section id="discover-page">
+      <div class="card hero-card">
+        <h2>Find a Curated Recipe</h2>
+        <p class="muted hero-sub">Search across every verified dish, ingredient, and spoken step in your collection.</p>
 
-      <div class="lang-row">
-        <label for="language-select"><strong>Spoken Language:</strong></label>
-        <select id="language-select">
-          <option value="auto" selected>Auto-detect (English / Hindi / Telugu)</option>
-          <option value="en">English</option>
-          <option value="hi">Hindi (हिन्दी)</option>
-          <option value="te">Telugu (తెలుగు)</option>
-        </select>
+        <form id="search-form" class="search-bar">
+          <input
+            type="search"
+            id="search-input"
+            placeholder="Search recipes, ingredients, or steps (e.g. bitter gourd, ghee, dosa)..."
+            autocomplete="off"
+          />
+          <button type="button" id="voice-search-btn" class="btn btn-icon" title="Search by voice" aria-label="Search by voice">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+          </button>
+          <button type="submit" class="btn btn-primary">Search</button>
+          <button type="button" id="clear-search-btn" class="btn btn-ghost hidden">Clear</button>
+        </form>
+
+        <div class="filter-row">
+          <div class="filter-chips" id="status-filters">
+            <button type="button" class="filter-chip active" data-status="ALL">All</button>
+            <button type="button" class="filter-chip" data-status="READY">Ready</button>
+            <button type="button" class="filter-chip" data-status="NEEDS_ANSWERS">Needs answers</button>
+          </div>
+
+          <select id="filter-language" class="filter-select" aria-label="Filter by language">
+            <option value="all" selected>All languages</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi (हिन्दी)</option>
+            <option value="te">Telugu (తెలుగు)</option>
+          </select>
+        </div>
       </div>
 
-      <form id="youtube-form" class="yt-bar">
-        <input
-          type="text"
-          id="youtube-input"
-          placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
-          required
-        />
-        <button type="submit" id="yt-btn" class="btn btn-primary">Get Recipe</button>
-      </form>
+      <div class="results-meta">
+        <span id="results-count" class="muted">Loading curated recipes...</span>
+      </div>
 
-      <div class="divider"><span>or upload a recipe audio / video clip</span></div>
+      <div id="curated-grid" class="curated-grid"></div>
 
-      <form id="upload-form">
-        <label class="file-box primary-file-box">
-          <span class="file-label">Audio or Video Clip (max 200 MB)</span>
-          <input
-            type="file"
-            id="media-input"
-            accept="audio/*,video/*,.mp4,.mov,.mkv,.webm,.m4v,.m4a,.mp3,.wav"
-          />
-          <small id="media-name">Supports MP4, MOV, WebM, MKV, M4A, MP3, WAV</small>
-        </label>
+      <div id="discover-empty" class="card empty-state hidden">
+        <h3>No matching recipes found</h3>
+        <p class="muted">Try a different keyword or add a new recipe from YouTube or a video clip.</p>
+        <button type="button" class="btn btn-primary" onclick="switchPage('add')">+ Add Recipe</button>
+      </div>
+    </section>
 
-        <details class="optional-json">
-          <summary>Optional: Upload Transcribe JSON file</summary>
-          <label class="file-box optional-file-box">
-            <span class="file-label">Amazon Transcribe JSON (optional)</span>
-            <input type="file" id="json-input" accept=".json,application/json" />
-            <small id="json-name">Skip local Whisper by attaching a pre-generated Transcribe JSON</small>
-          </label>
-        </details>
+    <!-- ==================== PAGE 2: ADD RECIPE ==================== -->
+    <section id="add-page" class="hidden">
+      <div class="card upload-card">
+        <h2>Add a Recipe from YouTube or Video</h2>
 
-        <div class="actions">
-          <button type="submit" id="submit-btn" class="btn btn-primary">Extract Recipe</button>
-          <button type="button" id="demo-btn" class="btn btn-secondary">Run Demo (Gajar ka Halwa)</button>
+        <div class="lang-row">
+          <label for="language-select"><strong>Spoken Language:</strong></label>
+          <select id="language-select">
+            <option value="auto" selected>Auto-detect (English / Hindi / Telugu)</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi (हिन्दी)</option>
+            <option value="te">Telugu (తెలుగు)</option>
+          </select>
         </div>
-      </form>
 
-      <div id="status-banner" class="status-banner hidden"></div>
+        <form id="youtube-form" class="yt-bar">
+          <input
+            type="text"
+            id="youtube-input"
+            placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
+            required
+          />
+          <button type="submit" id="yt-btn" class="btn btn-primary">Get Recipe</button>
+        </form>
+
+        <div class="divider"><span>or upload a recipe audio / video clip</span></div>
+
+        <form id="upload-form">
+          <label class="file-box primary-file-box">
+            <span class="file-label">Audio or Video Clip (up to 5 min)</span>
+            <input
+              type="file"
+              id="media-input"
+              accept="audio/*,video/*,.mp4,.mov,.mkv,.webm,.m4v,.m4a,.mp3,.wav"
+            />
+            <small id="media-name">Supports MP4, MOV, WebM, MKV, M4A, MP3, WAV</small>
+          </label>
+
+          <details class="optional-json">
+            <summary>Optional: Upload Transcribe JSON file</summary>
+            <label class="file-box optional-file-box">
+              <span class="file-label">Amazon Transcribe JSON (optional)</span>
+              <input type="file" id="json-input" accept=".json,application/json" />
+              <small id="json-name">Skip local Whisper by attaching a pre-generated Transcribe JSON</small>
+            </label>
+          </details>
+
+          <div class="actions">
+            <button type="submit" id="submit-btn" class="btn btn-primary">Extract Recipe</button>
+          </div>
+        </form>
+
+        <div id="status-banner" class="status-banner hidden"></div>
+      </div>
+
+      <section id="history-section" class="history-bar hidden">
+        <span class="history-label">Recent:</span>
+        <div id="history-list" class="history-list"></div>
+      </section>
     </section>
 
-    <section id="history-section" class="history-bar hidden">
-      <span class="history-label">Recent:</span>
-      <div id="history-list" class="history-list"></div>
-    </section>
-
+    <!-- ==================== CURATED RECIPE DETAIL VIEW ==================== -->
     <section id="recipe-section" class="hidden">
+      <div class="detail-nav">
+        <button type="button" class="btn btn-ghost" onclick="backFromDetail()">&larr; Back to Recipes</button>
+        <button type="button" class="btn btn-ghost" onclick="switchPage('add')">+ Add Another Recipe</button>
+      </div>
+
       <div id="audio-bar" class="card audio-bar hidden">
         <div class="audio-meta">
           <strong id="media-title">Original Media</strong>
@@ -102,8 +174,28 @@
       <div id="error-box" class="card error-box hidden"></div>
 
       <div id="questions-card" class="card questions-card hidden">
-        <h3>Questions for the Cook</h3>
-        <p class="muted">Answer any vague or unclear item below — it updates the recipe immediately.</p>
+        <div class="questions-header">
+          <div>
+            <h3>Questions for the Cook</h3>
+            <p class="muted">Listen to each question and answer by typing or speaking in English, Hindi, or Telugu.</p>
+          </div>
+          <div class="voice-controls">
+            <select id="qa-language-select" class="filter-select" aria-label="Voice language for questions">
+              <option value="auto">Auto (EN / HI / TE)</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+              <option value="te">Telugu (తెలుగు)</option>
+            </select>
+            <button type="button" id="read-all-btn" class="btn btn-ghost btn-with-icon" onclick="readAllQuestions()">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+              </svg>
+              <span>Read All</span>
+            </button>
+          </div>
+        </div>
         <div id="questions-list"></div>
       </div>
 

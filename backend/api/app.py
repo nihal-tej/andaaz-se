@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
-import re
+import shutil
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -12,13 +13,25 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadF
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from agent.extract import extract_and_verify
+from agent.extract import (
+    DEFAULT_MODEL_ID,
+    DEFAULT_OLLAMA_MODEL,
+    extract_and_verify,
+)
 from agent.schema import AnswerSubmission, Recipe
 from agent.verify import apply_family_answer
 from api.transcribe_local import (
     ALLOWED_LANGUAGE_CHOICES,
+    MAX_DURATION_SEC,
     SUPPORTED_LANGUAGES,
+    get_audio_duration,
     transcribe_audio_to_aws_json,
+)
+from api.video_local import (
+    DEFAULT_VISION_MODEL,
+    analyze_video_segments,
+    attach_visual_evidence,
+    has_video_stream,
 )
 from api.youtube_local import download_youtube_audio, extract_youtube_id
 
@@ -27,10 +40,12 @@ ROOT_DIR = BACKEND_DIR.parent
 DATA_DIR = ROOT_DIR / "local_data"
 AUDIO_DIR = DATA_DIR / "audio"
 RECIPES_DIR = DATA_DIR / "recipes"
+FRAMES_DIR = DATA_DIR / "frames"
 FRONTEND_DIR = ROOT_DIR / "frontend"
 
 AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 RECIPES_DIR.mkdir(parents=True, exist_ok=True)
+FRAMES_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_MEDIA_MB = int(os.environ.get("MAX_UPLOAD_MB", "200"))
 MAX_MEDIA_BYTES = MAX_MEDIA_MB * 1024 * 1024
@@ -54,111 +69,18 @@ MEDIA_MIME_OVERRIDES = {
     ".aac": "audio/aac",
 }
 
-# Broad cooking/kitchen terms across English, Hindi (Latin + Devanagari), and Telugu (Latin + Telugu)
-_COOKING_TERMS_ASCII = {
-    # English
-    "recipe", "cook", "cooking", "ingredient", "ingredients", "kitchen", "dish",
-    "oil", "ghee", "butter", "salt", "sugar", "water", "milk", "cream", "curd", "yogurt",
-    "pan", "pot", "kadhai", "kadai", "tawa", "stove", "oven", "flame", "heat", "cooker",
-    "boil", "fry", "roast", "bake", "simmer", "stir", "mix", "chop", "slice", "grate",
-    "grind", "paste", "blend", "marinate", "saute", "garnish", "serve", "soak", "peel",
-    "masala", "spice", "spices", "turmeric", "chilli", "chili", "pepper", "cumin",
-    "mustard", "coriander", "cardamom", "cinnamon", "clove", "garlic", "ginger",
-    "onion", "tomato", "potato", "carrot", "rice", "flour", "wheat", "dal", "lentil",
-    "chicken", "mutton", "fish", "egg", "paneer", "tofu", "curry", "chutney", "halwa",
-    "biryani", "pulao", "dosa", "idli", "sambar", "rasam", "roti", "chapati", "paratha",
-    "soup", "salad", "sauce", "gravy", "batter", "dough", "tadka", "temper",
-    "spoon", "teaspoon", "tablespoon", "tsp", "tbsp", "cup", "cups", "gram", "grams",
-    "kilo", "kg", "litre", "liter", "pinch", "taste", "minutes",
-    # Hindi / Hinglish
-    "tel", "namak", "cheeni", "chini", "paani", "pani", "doodh", "dudh", "haldi",
-    "mirch", "mirchi", "dhaniya", "jeera", "adrak", "lahsun", "lehsun", "pyaaz", "pyaz",
-    "tamatar", "chawal", "atta", "aata", "maida", "besan", "dahi", "gajar", "aloo",
-    "gobhi", "matar", "palak", "elaichi", "chammach", "chamach", "katori", "swad",
-    "pakao", "paka", "bhoono", "bhuno", "dalo", "daalo", "milao", "ubalo", "garam",
-    "aanch", "sabzi", "sabji", "kheer", "pakoda", "khana", "banate", "banayenge",
-    # Telugu / Tenglish
-    "nune", "noone", "neyyi", "uppu", "pasupu", "karam", "kaaram", "dhaniyala",
-    "jeelakarra", "aavalu", "karivepaku", "kothimeera", "allam", "vellulli",
-    "ullipaya", "tamata", "biyyam", "pindi", "perugu", "paalu", "neellu",
-    "koora", "kura", "pulusu", "pappu", "charu", "pachadi", "podi", "koncham",
-    "konchem", "ruchiki", "veyandi", "vesukondi", "kalapandi", "udikinchandi",
-    "vepandi", "mariginchandi", "manta", "vanta", "chesukondi",
-}
-
-_COOKING_TERMS_INDIC = (
-    # Hindi (Devanagari)
-    "तेल", "घी", "नमक", "चीनी", "पानी", "दूध", "हल्दी", "मिर्च", "धनिया", "जीरा",
-    "अदरक", "लहसुन", "प्याज", "टमाटर", "चावल", "आटा", "मैदा", "बेसन", "दही",
-    "पनीर", "आलू", "गाजर", "मसाला", "चम्मच", "कटोरी", "कप", "किलो", "ग्राम",
-    "स्वाद", "पका", "भून", "डाल", "मिला", "उबाल", "गरम", "आंच", "कड़ाही", "तवा",
-    "तड़का", "सब्जी", "रोटी", "हलवा", "रेसिपी", "खाना", "इलायची",
-    # Telugu (Telugu script)
-    "నూనె", "నెయ్యి", "ఉప్పు", "పసుపు", "కారం", "ధనియ", "జీలకర్ర", "ఆవాలు",
-    "కరివేపాకు", "కొత్తిమీర", "అల్లం", "వెల్లుల్లి", "ఉల్లిపాయ", "టమాటా", "బియ్యం",
-    "పిండి", "పెరుగు", "పాలు", "నీళ్ళు", "నీళ్లు", "కూర", "పులుసు", "పప్పు", "చారు",
-    "పచ్చడి", "పొడి", "మసాలా", "కొంచెం", "రుచికి", "వేయండి", "వేసుకోండి", "కలపండి",
-    "ఉడికించండి", "వేపండి", "మంట", "వంట", "రెసిపీ", "స్పూన్", "కప్పు", "నిమిషా",
-)
-
-_ASCII_WORD_RE = re.compile(r"[a-zA-Z]+")
-
 PROVIDER = os.environ.get("MODEL_PROVIDER", "ollama").lower()
 MODEL_ID = (
-    os.environ.get("OLLAMA_MODEL", "llama3.2")
+    os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
     if PROVIDER == "ollama"
-    else os.environ.get("MODEL_ID", "")
+    else os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
 )
 
 app = FastAPI(title="Andaaz Se Local API")
 
-DEMO_TRANSCRIBE_JSON: dict[str, Any] = {
-    "jobName": "demo-gajar-halwa",
-    "status": "COMPLETED",
-    "results": {
-        "transcripts": [
-            {
-                "transcript": (
-                    "Aaj hum gajar ka halwa bana rahe hain. "
-                    "Kadhai mein thoda sa ghee dalo aur garam karo. "
-                    "Ab ek kilo grated carrots dalkar achhe se bhoono jab tak color change ho jaye. "
-                    "Phir aadha litre doodh dalo aur slow flame par pakao jab tak doodh sookh jaye. "
-                    "Last mein koncham elaichi powder aur cheeni swad anusaar milao."
-                )
-            }
-        ],
-        "items": [
-            {"start_time": "0.40", "end_time": "1.20", "alternatives": [{"confidence": "0.97", "content": "Aaj"}], "type": "pronunciation"},
-            {"start_time": "1.20", "end_time": "2.10", "alternatives": [{"confidence": "0.96", "content": "hum"}], "type": "pronunciation"},
-            {"start_time": "2.10", "end_time": "3.00", "alternatives": [{"confidence": "0.98", "content": "gajar"}], "type": "pronunciation"},
-            {"start_time": "3.00", "end_time": "3.40", "alternatives": [{"confidence": "0.99", "content": "ka"}], "type": "pronunciation"},
-            {"start_time": "3.40", "end_time": "4.20", "alternatives": [{"confidence": "0.98", "content": "halwa"}], "type": "pronunciation"},
-            {"start_time": "4.80", "end_time": "5.40", "alternatives": [{"confidence": "0.95", "content": "Kadhai"}], "type": "pronunciation"},
-            {"start_time": "5.40", "end_time": "6.00", "alternatives": [{"confidence": "0.96", "content": "mein"}], "type": "pronunciation"},
-            {"start_time": "6.00", "end_time": "6.80", "alternatives": [{"confidence": "0.95", "content": "thoda"}], "type": "pronunciation"},
-            {"start_time": "6.80", "end_time": "7.10", "alternatives": [{"confidence": "0.94", "content": "sa"}], "type": "pronunciation"},
-            {"start_time": "7.10", "end_time": "8.00", "alternatives": [{"confidence": "0.98", "content": "ghee"}], "type": "pronunciation"},
-            {"start_time": "9.10", "end_time": "9.50", "alternatives": [{"confidence": "0.99", "content": "ek"}], "type": "pronunciation"},
-            {"start_time": "9.50", "end_time": "10.10", "alternatives": [{"confidence": "0.99", "content": "kilo"}], "type": "pronunciation"},
-            {"start_time": "10.10", "end_time": "10.80", "alternatives": [{"confidence": "0.97", "content": "grated"}], "type": "pronunciation"},
-            {"start_time": "10.80", "end_time": "11.60", "alternatives": [{"confidence": "0.98", "content": "carrots"}], "type": "pronunciation"},
-            {"start_time": "16.20", "end_time": "16.80", "alternatives": [{"confidence": "0.96", "content": "aadha"}], "type": "pronunciation"},
-            {"start_time": "16.80", "end_time": "17.40", "alternatives": [{"confidence": "0.97", "content": "litre"}], "type": "pronunciation"},
-            {"start_time": "17.40", "end_time": "18.10", "alternatives": [{"confidence": "0.98", "content": "doodh"}], "type": "pronunciation"},
-            {"start_time": "25.00", "end_time": "25.70", "alternatives": [{"confidence": "0.62", "content": "koncham"}], "type": "pronunciation"},
-            {"start_time": "25.70", "end_time": "26.50", "alternatives": [{"confidence": "0.65", "content": "elaichi"}], "type": "pronunciation"},
-            {"start_time": "26.50", "end_time": "27.20", "alternatives": [{"confidence": "0.95", "content": "powder"}], "type": "pronunciation"},
-            {"start_time": "27.50", "end_time": "28.30", "alternatives": [{"confidence": "0.96", "content": "cheeni"}], "type": "pronunciation"},
-        ],
-        "audio_segments": [
-            {"id": 0, "start_time": "0.40", "end_time": "4.50", "transcript": "Aaj hum gajar ka halwa bana rahe hain.", "items": [0, 1, 2, 3, 4]},
-            {"id": 1, "start_time": "4.80", "end_time": "8.60", "transcript": "Kadhai mein thoda sa ghee dalo aur garam karo.", "items": [5, 6, 7, 8, 9]},
-            {"id": 2, "start_time": "9.10", "end_time": "15.50", "transcript": "Ab ek kilo grated carrots dalkar achhe se bhoono jab tak color change ho jaye.", "items": [10, 11, 12, 13]},
-            {"id": 3, "start_time": "16.20", "end_time": "24.20", "transcript": "Phir aadha litre doodh dalo aur slow flame par pakao jab tak doodh sookh jaye.", "items": [14, 15, 16]},
-            {"id": 4, "start_time": "25.00", "end_time": "30.00", "transcript": "Last mein koncham elaichi powder aur cheeni swad anusaar milao.", "items": [17, 18, 19, 20]},
-        ],
-    },
-}
+# Holds transient non-recipe / failure results so active polling can show the message
+# without persisting invalid items into local_data/.
+_EPHEMERAL_RESULTS: dict[str, dict[str, Any]] = {}
 
 
 def _recipe_path(recipe_id: str) -> Path:
@@ -206,7 +128,7 @@ def _load_recipe(recipe_id: str) -> Recipe:
 
 
 def _media_file_for(recipe: Recipe) -> Optional[Path]:
-    if not recipe.audioKey or recipe.audioKey.startswith("demo/"):
+    if not recipe.audioKey:
         return None
     candidate = AUDIO_DIR / Path(recipe.audioKey).name
     return candidate if candidate.is_file() else None
@@ -231,29 +153,82 @@ def _extract_transcript_text(transcribe_data: dict[str, Any]) -> str:
     return " ".join(parts).strip()
 
 
-def _count_cooking_signals(text: str) -> int:
-    if not text:
-        return 0
-    hits = 0
-    words = {w.lower() for w in _ASCII_WORD_RE.findall(text)}
-    hits += len(words & _COOKING_TERMS_ASCII)
-    for term in _COOKING_TERMS_INDIC:
-        if term in text:
-            hits += 1
-    return hits
+def _delete_recipe_artifacts(recipe_id: str, media_path: Optional[Path] = None) -> None:
+    """Removes any persisted recipe JSON, metadata, media file, and extracted frames."""
+    _recipe_path(recipe_id).unlink(missing_ok=True)
+    _meta_path(recipe_id).unlink(missing_ok=True)
+    if media_path is not None:
+        media_path.unlink(missing_ok=True)
+    for leftover in AUDIO_DIR.glob(f"{recipe_id}.*"):
+        leftover.unlink(missing_ok=True)
+    frames_dir = FRAMES_DIR / recipe_id
+    if frames_dir.is_dir():
+        shutil.rmtree(frames_dir, ignore_errors=True)
 
 
-def _save_not_recipe(recipe_id: str, audio_key: str, detail: str = NOT_RECIPE_MESSAGE) -> None:
-    _update_meta(recipe_id, {"notRecipe": True})
-    _save_recipe(
-        Recipe(
-            recipeId=recipe_id,
-            status="FAILED",
-            title="Not a Recipe Video",
-            audioKey=audio_key,
-            errorMessage=detail,
-        )
+def _save_not_recipe(
+    recipe_id: str,
+    audio_key: str,
+    detail: str = NOT_RECIPE_MESSAGE,
+    media_path: Optional[Path] = None,
+) -> None:
+    meta = _load_meta(recipe_id)
+    lang_code = meta.get("language")
+    failed = Recipe(
+        recipeId=recipe_id,
+        status="FAILED",
+        title="Not a Recipe Video",
+        audioKey=audio_key,
+        errorMessage=detail,
     )
+    payload = failed.model_dump(mode="json")
+    payload.update(
+        {
+            "hasAudio": False,
+            "audioUrl": None,
+            "mediaType": None,
+            "youtubeUrl": meta.get("youtubeUrl"),
+            "sourceTitle": meta.get("sourceTitle"),
+            "language": lang_code,
+            "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
+            "notRecipe": True,
+        }
+    )
+    _delete_recipe_artifacts(recipe_id, media_path)
+    _EPHEMERAL_RESULTS[recipe_id] = payload
+
+
+def _save_failed_ephemeral(
+    recipe_id: str,
+    audio_key: str,
+    title: str,
+    detail: str,
+    media_path: Optional[Path] = None,
+) -> None:
+    meta = _load_meta(recipe_id)
+    lang_code = meta.get("language")
+    failed = Recipe(
+        recipeId=recipe_id,
+        status="FAILED",
+        title=title,
+        audioKey=audio_key,
+        errorMessage=detail,
+    )
+    payload = failed.model_dump(mode="json")
+    payload.update(
+        {
+            "hasAudio": False,
+            "audioUrl": None,
+            "mediaType": None,
+            "youtubeUrl": meta.get("youtubeUrl"),
+            "sourceTitle": meta.get("sourceTitle"),
+            "language": lang_code,
+            "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
+            "notRecipe": False,
+        }
+    )
+    _delete_recipe_artifacts(recipe_id, media_path)
+    _EPHEMERAL_RESULTS[recipe_id] = payload
 
 
 async def _save_upload_chunked(upload: UploadFile, dest: Path) -> None:
@@ -299,7 +274,6 @@ def _run_pipeline_sync(
     language: str = "auto",
 ) -> None:
     try:
-        source_title = ""
         if youtube_url:
             _save_recipe(
                 Recipe(
@@ -338,8 +312,27 @@ def _run_pipeline_sync(
                 recipe_id,
                 audio_key,
                 "No spoken recipe instructions were detected in this clip. Please upload a recipe video.",
+                media_path=media_path,
             )
             return
+
+        visual_by_seg = {}
+        if (
+            media_path is not None
+            and PROVIDER == "ollama"
+            and has_video_stream(media_path)
+        ):
+            _save_recipe(
+                Recipe(
+                    recipeId=recipe_id,
+                    status="EXTRACTING",
+                    title="Analyzing video frames & gestures...",
+                    audioKey=audio_key,
+                )
+            )
+            visual_by_seg = analyze_video_segments(
+                transcribe_data, media_path, FRAMES_DIR, recipe_id
+            )
 
         _save_recipe(
             Recipe(
@@ -362,32 +355,44 @@ def _run_pipeline_sync(
         )
         verified_recipe: Recipe = result.recipe if hasattr(result, "recipe") else result
 
-        # Guard 2: Catch non-recipe videos via LLM isCookingAudio flag, empty extraction, or zero cooking signals
-        cooking_hits = _count_cooking_signals(f"{source_title} {full_text}")
+        # Guard 2: Only label as non-recipe when the model explicitly says it is not cooking audio
         err_lower = (verified_recipe.errorMessage or "").lower()
         flagged_by_model = verified_recipe.status == "FAILED" and any(
             kw in err_lower for kw in ("cooking", "recipe", "food", "not a")
         )
-        empty_extraction = (
-            len(verified_recipe.ingredients) == 0 and len(verified_recipe.steps) == 0
-        )
-        no_cooking_signals = cooking_hits == 0
-
-        if flagged_by_model or empty_extraction or no_cooking_signals:
-            _save_not_recipe(recipe_id, audio_key, NOT_RECIPE_MESSAGE)
+        if flagged_by_model:
+            _save_not_recipe(recipe_id, audio_key, NOT_RECIPE_MESSAGE, media_path=media_path)
             return
 
+        if (
+            len(verified_recipe.ingredients) == 0
+            and len(verified_recipe.steps) == 0
+            and not verified_recipe.questions
+        ):
+            _save_failed_ephemeral(
+                recipe_id,
+                audio_key,
+                verified_recipe.title or "Extraction failed",
+                (
+                    "Detected speech, but could not verify ingredients or steps from the transcript. "
+                    "Try a clearer recording or a stronger local model."
+                ),
+                media_path=media_path,
+            )
+            return
+
+        verified_recipe = attach_visual_evidence(verified_recipe, visual_by_seg)
+
+        _EPHEMERAL_RESULTS.pop(recipe_id, None)
         _update_meta(recipe_id, {"notRecipe": False})
         _save_recipe(verified_recipe)
     except Exception as exc:
-        _save_recipe(
-            Recipe(
-                recipeId=recipe_id,
-                status="FAILED",
-                title="Processing failed",
-                audioKey=audio_key,
-                errorMessage=str(exc),
-            )
+        _save_failed_ephemeral(
+            recipe_id,
+            audio_key,
+            "Processing failed",
+            str(exc),
+            media_path=media_path,
         )
 
 
@@ -397,33 +402,85 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "provider": PROVIDER,
         "model": MODEL_ID,
+        "visionModel": os.environ.get("OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL)
+        if PROVIDER == "ollama"
+        else None,
         "languages": list(SUPPORTED_LANGUAGES.keys()),
     }
 
 
+def _recipe_thumbnail(recipe: Recipe) -> Optional[str]:
+    for ing in recipe.ingredients:
+        if ing.visualEvidence and ing.visualEvidence.frameUrl:
+            return ing.visualEvidence.frameUrl
+    for step in recipe.steps:
+        if step.visualEvidence and step.visualEvidence.frameUrl:
+            return step.visualEvidence.frameUrl
+    return None
+
+
 @app.get("/api/recipes")
-def list_recipes() -> list[dict[str, Any]]:
+def list_recipes(
+    q: Optional[str] = None,
+    language: Optional[str] = None,
+    status: Optional[str] = None,
+    curated_only: bool = False,
+) -> list[dict[str, Any]]:
     files = sorted(
         (p for p in RECIPES_DIR.glob("*.json") if not p.name.endswith(".meta.json")),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
+    query = (q or "").strip().lower()
+    lang_filter = (language or "").strip().lower()
+    status_filter = (status or "").strip().upper()
     out = []
-    for p in files[:30]:
+    for p in files[:60]:
         try:
             r = Recipe.model_validate(json.loads(p.read_text(encoding="utf-8")))
             meta = _load_meta(r.recipeId)
+            not_recipe = bool(meta.get("notRecipe", False))
+            if curated_only and (not_recipe or r.status not in {"READY", "NEEDS_ANSWERS"}):
+                continue
+
+            lang_code = meta.get("language")
+            if lang_filter and lang_filter != "all" and lang_code != lang_filter:
+                continue
+            if status_filter and status_filter != "ALL" and r.status != status_filter:
+                continue
+
             label = (
                 r.title
                 if r.title != "Untitled Recipe"
                 else (meta.get("sourceTitle") or r.title)
             )
+            if query:
+                haystack = " ".join(
+                    [
+                        label,
+                        meta.get("sourceTitle") or "",
+                        *(i.name for i in r.ingredients),
+                        *(i.heardAs for i in r.ingredients),
+                        *(s.text for s in r.steps),
+                        *(s.quote for s in r.steps),
+                    ]
+                ).lower()
+                if query not in haystack:
+                    continue
+
             out.append(
                 {
                     "recipeId": r.recipeId,
                     "title": label,
                     "status": r.status,
-                    "questionCount": sum(1 for q in r.questions if not q.answer),
+                    "questionCount": sum(1 for q_item in r.questions if not q_item.answer),
+                    "ingredientCount": len(r.ingredients),
+                    "stepCount": len(r.steps),
+                    "previewIngredients": [i.name for i in r.ingredients[:4]],
+                    "thumbnailUrl": _recipe_thumbnail(r),
+                    "language": lang_code,
+                    "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
+                    "notRecipe": not_recipe,
                 }
             )
         except Exception:
@@ -435,11 +492,9 @@ def list_recipes() -> list[dict[str, Any]]:
 async def create_recipe(
     background_tasks: BackgroundTasks,
     media: Optional[UploadFile] = File(default=None),
-    audio: Optional[UploadFile] = File(default=None),
     transcript: Optional[UploadFile] = File(default=None),
     youtube_url: Optional[str] = Form(default=None),
     language: str = Form(default="auto"),
-    use_demo: bool = Form(default=False),
 ) -> dict[str, Any]:
     lang_clean = (language or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
@@ -448,12 +503,11 @@ async def create_recipe(
             detail="Only English (en), Hindi (hi), and Telugu (te) are supported.",
         )
 
-    upload_file = media or audio
     yt_clean = (youtube_url or "").strip() or None
-    if not use_demo and not yt_clean and upload_file is None and transcript is None:
+    if not yt_clean and media is None and transcript is None:
         raise HTTPException(
             status_code=400,
-            detail="Paste a YouTube link, upload an audio/video clip (or optional Transcribe JSON), or run the demo.",
+            detail="Paste a YouTube link or upload an audio/video clip (or optional Transcribe JSON).",
         )
 
     if yt_clean and not extract_youtube_id(yt_clean):
@@ -464,22 +518,30 @@ async def create_recipe(
 
     recipe_id = uuid.uuid4().hex[:10]
     media_path: Optional[Path] = None
-    audio_key = f"demo/{recipe_id}"
+    audio_key = f"uploads/{recipe_id}"
     transcribe_data: Optional[dict[str, Any]] = None
 
     if yt_clean:
-        audio_key = f"uploads/{recipe_id}.m4a"
+        audio_key = f"uploads/{recipe_id}.mp4"
         _update_meta(recipe_id, {"youtubeUrl": yt_clean})
-    elif upload_file is not None and upload_file.filename:
-        ext = Path(upload_file.filename).suffix.lower() or ".mp4"
+    elif media is not None and media.filename:
+        ext = Path(media.filename).suffix.lower() or ".mp4"
         saved_name = f"{recipe_id}{ext}"
         media_path = AUDIO_DIR / saved_name
-        await _save_upload_chunked(upload_file, media_path)
+        await _save_upload_chunked(media, media_path)
+        duration = get_audio_duration(media_path)
+        if duration is not None and duration > MAX_DURATION_SEC:
+            media_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Clip is {int(duration // 60)}m {int(duration % 60)}s long. "
+                    f"Please upload a video or audio clip up to {int(MAX_DURATION_SEC // 60)} minutes."
+                ),
+            )
         audio_key = f"uploads/{saved_name}"
 
-    if use_demo:
-        transcribe_data = DEMO_TRANSCRIBE_JSON
-    elif transcript is not None and transcript.filename and not yt_clean:
+    if transcript is not None and transcript.filename and not yt_clean:
         try:
             raw_bytes = await transcript.read()
             transcribe_data = json.loads(raw_bytes.decode("utf-8"))
@@ -518,8 +580,48 @@ async def create_recipe(
     return _serialize_recipe(initial)
 
 
+@app.post("/api/transcribe")
+async def transcribe_voice_clip(
+    audio: UploadFile = File(...),
+    language: str = Form(default="auto"),
+) -> dict[str, Any]:
+    """Transcribes a short voice search query or spoken question answer via local Whisper."""
+    lang_clean = (language or "auto").strip().lower()
+    if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
+        raise HTTPException(
+            status_code=400,
+            detail="Only English (en), Hindi (hi), and Telugu (te) are supported.",
+        )
+
+    suffix = Path(audio.filename or "voice.webm").suffix.lower() or ".webm"
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            while chunk := await audio.read(1024 * 1024):
+                tmp.write(chunk)
+        transcribe_data, resolved_lang = transcribe_audio_to_aws_json(
+            tmp_path, job_name="voice-query", language=lang_clean
+        )
+        text = _extract_transcript_text(transcribe_data)
+        return {
+            "text": text,
+            "language": resolved_lang,
+            "languageLabel": SUPPORTED_LANGUAGES.get(resolved_lang),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 @app.get("/api/recipes/{recipe_id}")
 def get_recipe(recipe_id: str) -> dict[str, Any]:
+    if recipe_id in _EPHEMERAL_RESULTS:
+        return _EPHEMERAL_RESULTS[recipe_id]
     return _serialize_recipe(_load_recipe(recipe_id))
 
 
@@ -549,6 +651,18 @@ def get_media(recipe_id: str) -> FileResponse:
         or "application/octet-stream"
     )
     return FileResponse(path, media_type=media_type)
+
+
+@app.get("/api/frames/{recipe_id}/{frame_name}")
+def get_frame(recipe_id: str, frame_name: str) -> FileResponse:
+    safe_recipe = Path(recipe_id).name
+    safe_frame = Path(frame_name).name
+    if safe_recipe != recipe_id or safe_frame != frame_name or not safe_frame.endswith(".jpg"):
+        raise HTTPException(status_code=400, detail="Invalid frame path.")
+    path = FRAMES_DIR / safe_recipe / safe_frame
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Frame not found.")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 if FRONTEND_DIR.is_dir():
