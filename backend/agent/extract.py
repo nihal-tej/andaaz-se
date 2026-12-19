@@ -127,26 +127,43 @@ def _get_bedrock_client(region_name: str) -> Any:
 
 def _extract_with_ollama(prompt: str, model_id: str) -> DraftRecipe:
     """
-    Uses Ollama's native JSON-schema constrained decoding so local models like
-    llama3.1 always emit valid JSON arrays instead of stringified tool arguments.
+    Streams JSON output from local Ollama with explicit context and output caps
+    so small local models (like llama3.2) cannot hang in a grammar loop.
     """
+    import httpx
     import ollama
 
     host = os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
     ollama_model = os.environ.get("OLLAMA_MODEL") or model_id or DEFAULT_OLLAMA_MODEL
-    client = ollama.Client(host=host, timeout=600)
-    response = client.chat(
+    timeout = httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)
+    client = ollama.Client(host=host, timeout=timeout)
+
+    stream = client.chat(
         model=ollama_model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
-        format=DraftRecipe.model_json_schema(),
-        options={"temperature": 0.0},
+        format="json",
+        options={
+            "temperature": 0.0,
+            "num_ctx": 8192,
+            "num_predict": 2048,
+            "repeat_penalty": 1.15,
+        },
+        keep_alive="15m",
+        stream=True,
     )
-    raw_json = _extract_json_object(response["message"]["content"])
-    return DraftRecipe.model_validate_json(raw_json)
 
+    parts: list[str] = []
+    for chunk in stream:
+        msg = chunk.get("message") if isinstance(chunk, dict) else getattr(chunk, "message", None)
+        content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+        if content:
+            parts.append(content)
+
+    raw_json = _extract_json_object("".join(parts))
+    return DraftRecipe.model_validate_json(raw_json)
 
 def _extract_with_strands(
     prompt: str,
