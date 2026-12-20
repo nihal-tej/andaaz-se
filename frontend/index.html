@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Andaaz Se — Curated Family Recipes</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b84a27'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-family='sans-serif' font-weight='bold' fill='white'%3EA%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand" onclick="switchPage('discover')" role="button" tabindex="0">
+      <h1>Andaaz Se</h1>
+      <p>Curated spoken &amp; video recipes — grounded to audio, verified with visual cues.</p>
+    </div>
+
+    <div class="topbar-right">
+      <nav id="page-nav" class="page-nav hidden" aria-label="Primary navigation">
+        <button type="button" id="nav-discover" class="nav-tab active" onclick="switchPage('discover')">
+          Recipes
+        </button>
+        <button type="button" id="nav-add" class="nav-tab" onclick="switchPage('add')">
+          + Add Recipe
+        </button>
+      </nav>
+      <div id="user-menu" class="user-menu hidden">
+        <span id="user-badge" class="pill pill-muted"></span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="logoutUser()">Log out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== AUTH PAGE: LOGIN / SIGN UP ==================== -->
+    <section id="auth-page" class="auth-shell">
+      <div class="card auth-card">
+        <div class="auth-head">
+          <h2>Welcome to Andaaz Se</h2>
+          <p class="muted">Sign in to add, verify, and manage your recipes. Other cooks only see your recipes once they are marked <strong>Ready</strong>.</p>
+        </div>
+
+        <div class="auth-tabs" role="tablist">
+          <button type="button" id="auth-tab-login" class="auth-tab active" onclick="switchAuthTab('login')">Log in</button>
+          <button type="button" id="auth-tab-register" class="auth-tab" onclick="switchAuthTab('register')">Create account</button>
+        </div>
+
+        <form id="login-form" class="auth-form">
+          <label class="auth-field">
+            <span>Username</span>
+            <input type="text" id="login-username" placeholder="e.g. harsha" autocomplete="username" required />
+          </label>
+          <label class="auth-field">
+            <span>Password</span>
+            <input type="password" id="login-password" placeholder="Enter your password" autocomplete="current-password" required />
+          </label>
+          <button type="submit" id="login-submit-btn" class="btn btn-primary auth-submit">Log in</button>
+        </form>
+
+        <form id="register-form" class="auth-form hidden">
+          <label class="auth-field">
+            <span>Display Name</span>
+            <input type="text" id="register-display-name" placeholder="e.g. Harsha's Kitchen" maxlength="60" required />
+          </label>
+          <label class="auth-field">
+            <span>Username</span>
+            <input type="text" id="register-username" placeholder="3-32 chars (letters, numbers, _ . -)" autocomplete="username" required />
+          </label>
+          <label class="auth-field">
+            <span>Password</span>
+            <input type="password" id="register-password" placeholder="At least 4 characters" minlength="4" autocomplete="new-password" required />
+          </label>
+          <button type="submit" id="register-submit-btn" class="btn btn-primary auth-submit">Create account</button>
+        </form>
+
+        <div id="auth-error" class="auth-error hidden"></div>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 1: CURATED SEARCH ==================== -->
+    <section id="discover-page" class="hidden">
+      <div class="card hero-card">
+        <h2>Find a Curated Recipe</h2>
+        <p class="muted hero-sub">Search by recipe name, ingredients, or steps — and filter by cook. Only <strong>Ready</strong> recipes are shared with other users.</p>
+
+        <form id="search-form" class="search-bar">
+          <input
+            type="search"
+            id="search-input"
+            placeholder="Search recipes, ingredients, or cook name (e.g. bitter gourd, ghee, harsha)..."
+            autocomplete="off"
+          />
+          <button type="button" id="voice-search-btn" class="btn btn-icon" title="Search by voice" aria-label="Search by voice">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+          </button>
+          <button type="submit" class="btn btn-primary">Search</button>
+          <button type="button" id="clear-search-btn" class="btn btn-ghost hidden">Clear</button>
+        </form>
+
+        <div class="filter-row">
+          <div class="filter-chips" id="status-filters">
+            <button type="button" class="filter-chip active" data-status="ALL">All</button>
+            <button type="button" class="filter-chip" data-status="READY">Ready</button>
+            <button type="button" class="filter-chip" data-status="NEEDS_ANSWERS">Needs answers</button>
+          </div>
+
+          <div class="filter-selects">
+            <select id="filter-user" class="filter-select" aria-label="Filter by cook">
+              <option value="all" selected>All cooks</option>
+              <option value="__mine__">My recipes</option>
+            </select>
+            <select id="filter-language" class="filter-select" aria-label="Filter by language">
+              <option value="all" selected>All languages</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+              <option value="te">Telugu (తెలుగు)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="results-meta">
+        <span id="results-count" class="muted">Loading curated recipes...</span>
+      </div>
+
+      <div id="curated-grid" class="curated-grid"></div>
+
+      <div id="discover-empty" class="card empty-state hidden">
+        <h3>No matching recipes found</h3>
+        <p class="muted">Try a different keyword or add a new recipe from YouTube or a video clip.</p>
+        <button type="button" class="btn btn-primary" onclick="switchPage('add')">+ Add Recipe</button>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 2: ADD RECIPE ==================== -->
+    <section id="add-page" class="hidden">
+      <div class="card upload-card">
+        <h2>Add a Recipe from YouTube or Video</h2>
+
+        <div class="lang-row">
+          <label for="language-select"><strong>Spoken Language:</strong></label>
+          <select id="language-select">
+            <option value="auto" selected>Auto-detect (English / Hindi / Telugu)</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi (हिन्दी)</option>
+            <option value="te">Telugu (తెలుగు)</option>
+          </select>
+        </div>
+
+        <form id="youtube-form" class="yt-bar">
+          <input
+            type="text"
+            id="youtube-input"
+            placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
+            required
+          />
+          <button type="submit" id="yt-btn" class="btn btn-primary">Get Recipe</button>
+        </form>
+
+        <div class="divider"><span>or upload a recipe audio / video clip</span></div>
+
+        <form id="upload-form">
+          <label class="file-box primary-file-box">
+            <span class="file-label">Audio or Video Clip (up to 6 min, max 10 MB)</span>
+            <input
+              type="file"
+              id="media-input"
+              accept="audio/*,video/*,.m4a,.mp3,.wav,.ogg,.webm,.flac,.amr,.mp4,.mov,.m4v,.mkv"
+            />
+            <small id="media-name">Supports M4A, MP3, WAV, OGG, WebM, FLAC, AMR, MP4, MOV</small>
+          </label>
+
+          <div class="actions">
+            <button type="submit" id="submit-btn" class="btn btn-primary">Extract Recipe</button>
+            <button type="button" id="record-recipe-btn" class="btn btn-ghost btn-with-icon" onclick="toggleRecipeRecording(this)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" y1="19" x2="12" y2="22"/>
+              </svg>
+              <span id="record-recipe-label">Record Audio</span>
+            </button>
+          </div>
+        </form>
+
+        <div id="status-banner" class="status-banner hidden"></div>
+      </div>
+
+      <section id="history-section" class="history-bar hidden">
+        <span class="history-label">Recent:</span>
+        <div id="history-list" class="history-list"></div>
+      </section>
+    </section>
+
+    <!-- ==================== CURATED RECIPE DETAIL VIEW ==================== -->
+    <section id="recipe-section" class="hidden">
+      <div class="detail-nav">
+        <button type="button" class="btn btn-ghost" onclick="backFromDetail()">&larr; Back to Recipes</button>
+        <div class="detail-actions">
+          <button type="button" id="cooking-mode-btn" class="btn btn-primary hidden" onclick="openCookingMode()">Cooking Mode</button>
+          <button type="button" class="btn btn-ghost" onclick="switchPage('add')">+ Add Another Recipe</button>
+          <button type="button" id="delete-recipe-btn" class="btn btn-danger-ghost" onclick="deleteCurrentRecipe()">Delete</button>
+        </div>
+      </div>
+
+      <div id="audio-bar" class="card audio-bar hidden">
+        <div class="audio-meta">
+          <strong id="media-title">Original Media</strong>
+          <span id="audio-jump-label" class="muted">Tap Play on any ingredient or step to jump</span>
+        </div>
+        <audio id="recipe-audio" controls preload="metadata" class="hidden"></audio>
+        <video id="recipe-video" controls playsinline preload="metadata" class="hidden"></video>
+      </div>
+
+      <div class="card recipe-header">
+        <div class="recipe-header-main">
+          <div id="recipe-title-row" class="recipe-title-row">
+            <h2 id="recipe-title">Recipe</h2>
+            <button type="button" id="edit-title-btn" class="btn-icon-title hidden" onclick="startEditTitle()" title="Rename recipe" aria-label="Rename recipe">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"/>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+              </svg>
+            </button>
+          </div>
+          <form id="rename-form" class="rename-form hidden" onsubmit="saveRecipeTitle(event)">
+            <input id="rename-input" type="text" maxlength="120" required aria-label="New recipe name" />
+            <button type="submit" class="btn btn-primary btn-sm">Save</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="cancelEditTitle()">Cancel</button>
+          </form>
+          <div id="owner-meta" class="source-meta hidden"></div>
+          <div id="source-meta" class="source-meta hidden"></div>
+          <div id="recipe-stats" class="stats-row"></div>
+        </div>
+        <span id="recipe-status" class="pill"></span>
+      </div>
+
+      <div id="not-recipe-box" class="card not-recipe-box hidden">
+        <h3>Not a Recipe Video</h3>
+        <p id="not-recipe-text">This does not appear to be a recipe video or audio. Please upload a recipe video.</p>
+      </div>
+
+      <div id="error-box" class="card error-box hidden"></div>
+
+      <div id="questions-card" class="card questions-card hidden">
+        <div class="questions-header">
+          <div>
+            <h3>Questions for the Cook</h3>
+            <p class="muted">Listen to each question and answer by typing or speaking in English, Hindi, or Telugu.</p>
+          </div>
+          <div class="voice-controls">
+            <select id="qa-language-select" class="filter-select" aria-label="Voice language for questions">
+              <option value="auto">Auto (EN / HI / TE)</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+              <option value="te">Telugu (తెలుగు)</option>
+            </select>
+            <button type="button" id="read-all-btn" class="btn btn-ghost btn-with-icon" onclick="readAllQuestions()">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+              </svg>
+              <span>Read All</span>
+            </button>
+          </div>
+        </div>
+        <div id="questions-list"></div>
+      </div>
+
+      <div id="recipe-columns" class="two-col">
+        <section class="card">
+          <div class="section-head">
+            <h3>Ingredients</h3>
+            <div class="scale-control" aria-label="Scale quantities">
+              <span class="muted">Scale:</span>
+              <button type="button" class="scale-btn" data-scale="0.5" onclick="setScale(0.5)">0.5&times;</button>
+              <button type="button" class="scale-btn active" data-scale="1" onclick="setScale(1)">1&times;</button>
+              <button type="button" class="scale-btn" data-scale="2" onclick="setScale(2)">2&times;</button>
+              <button type="button" class="scale-btn" data-scale="3" onclick="setScale(3)">3&times;</button>
+              <form id="custom-scale-form" class="custom-scale-form" onsubmit="applyCustomScale(event)">
+                <input
+                  type="number"
+                  id="custom-scale-input"
+                  class="custom-scale-input"
+                  min="0.1"
+                  max="1000"
+                  step="any"
+                  placeholder="1-1000"
+                  aria-label="Custom scale multiplier up to 1000"
+                />
+                <button type="submit" class="scale-btn">Apply</button>
+              </form>
+            </div>
+          </div>
+          <p class="muted scale-note hidden" id="scale-note"></p>
+          <ul id="ingredients-list" class="item-list"></ul>
+        </section>
+
+        <section class="card">
+          <h3>Steps</h3>
+          <ol id="steps-list" class="step-list"></ol>
+        </section>
+      </div>
+
+      <section id="curated-final-card" class="card curated-final-card hidden">
+        <div class="section-head">
+          <div>
+            <h3>Curated Final Recipe</h3>
+            <p class="muted curated-final-sub">All questions answered — here is your clean, ready-to-cook recipe.</p>
+          </div>
+          <div class="detail-actions">
+            <button type="button" class="btn btn-ghost" onclick="copyCuratedRecipe()">Copy Recipe</button>
+            <button type="button" class="btn btn-primary" onclick="window.print()">Print</button>
+          </div>
+        </div>
+        <div id="curated-final-body"></div>
+      </section>
+    </section>
+
+    <!-- ==================== COOKING MODE OVERLAY ==================== -->
+    <div id="cooking-modal" class="cooking-modal hidden" role="dialog" aria-modal="true" aria-label="Cooking Mode">
+      <div class="cooking-sheet">
+        <div class="cooking-top">
+          <span id="cooking-progress" class="pill pill-muted">Step 1 of 1</span>
+          <button type="button" class="btn btn-ghost" onclick="closeCookingMode()">Exit</button>
+        </div>
+        <h2 id="cooking-step-text" class="cooking-step-text"></h2>
+        <div id="cooking-cue" class="cue-tag hidden"></div>
+        <blockquote id="cooking-quote" class="cooking-quote"></blockquote>
+        <div id="cooking-visual" class="hidden"></div>
+        <div class="cooking-audio-actions">
+          <button type="button" class="btn-play" id="cooking-play-btn">&#9654; Play clip</button>
+          <button type="button" class="btn btn-ghost" id="cooking-speak-btn">Listen</button>
+        </div>
+        <div class="cooking-nav">
+          <button type="button" class="btn btn-ghost" id="cooking-prev-btn" onclick="stepCookingMode(-1)">&larr; Previous</button>
+          <button type="button" class="btn btn-primary" id="cooking-next-btn" onclick="stepCookingMode(1)">Next &rarr;</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

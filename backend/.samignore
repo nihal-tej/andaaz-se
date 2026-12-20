@@ -1,0 +1,13 @@
+.pytest_cache/
+__pycache__/
+*.pyc
+tests/
+local_data/
+eval_baseline.py
+local_run.py
+pytest.ini
+api/transcribe_local.py
+api/video_local.py
+api/youtube_local.py
+api/local_app.py
+

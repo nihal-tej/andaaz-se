@@ -1,0 +1,323 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Andaaz Se (Mode A — Sarvam AI / Groq Whisper + Bedrock Nova 2 Lite) in ap-south-1.
+  API Gateway HTTP API + API Lambda + Private S3 + Async Agent Lambda + DynamoDB.
+
+Parameters:
+  ModelId:
+    Type: String
+    Default: "global.amazon.nova-2-lite-v1:0"
+    Description: Exact Amazon Bedrock model or inference profile ID available in ap-south-1.
+  Languages:
+    Type: String
+    Default: "en-IN,hi-IN"
+    Description: Supported language codes (e.g. en-IN,hi-IN).
+  AllowedOrigin:
+    Type: String
+    Default: "http://localhost:8000"
+    AllowedPattern: "^https?://.+[^/]$"
+    ConstraintDescription: Must start with http:// or https:// and have NO trailing slash.
+    Description: Frontend origin allowed in API Gateway and S3 CORS (set to Amplify URL without trailing slash).
+  SttProvider:
+    Type: String
+    Default: "auto"
+    AllowedValues:
+      - auto
+      - sarvam
+      - groq
+    Description: Speech-to-text backend ("auto" picks Sarvam when SarvamApiKey is set, otherwise Groq).
+  SarvamApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Sarvam AI API subscription key for saaras:v4 STT and mayura:v1 translation (never commit to git).
+  SarvamSttModel:
+    Type: String
+    Default: "saaras:v4"
+    Description: Sarvam AI STT model ID.
+  SarvamTranslateModel:
+    Type: String
+    Default: "mayura:v1"
+    Description: Sarvam AI translation model ID.
+  GroqApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional Groq API key for free-tier Whisper fallback (never commit to git).
+  WhisperModel:
+    Type: String
+    Default: "whisper-large-v3-turbo"
+    Description: Groq Whisper model ID when using Groq fallback.
+  StrandsLayerArn:
+    Type: String
+    Default: "arn:aws:lambda:ap-south-1:856699698935:layer:strands-agents-py3_12-x86_64:2"
+    Description: Strands Agents Python 3.12 x86_64 Lambda layer ARN for ap-south-1.
+  MaxUploadMb:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 25
+    Description: Maximum allowed upload size in MB (enforced by API and S3 presigned POST policy).
+  MaxDurationSec:
+    Type: Number
+    Default: 360
+    MinValue: 30
+    MaxValue: 600
+    Description: Maximum allowed audio duration in seconds (default 6 minutes).
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Tracing: PassThrough
+
+Resources:
+  AudioBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - POST
+              - PUT
+              - GET
+              - HEAD
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireUploadedAudioAfter7Days
+            Prefix: uploads/
+            Status: Enabled
+            ExpirationInDays: 7
+          - Id: ExpireTranscriptsAfter7Days
+            Prefix: transcripts/
+            Status: Enabled
+            ExpirationInDays: 7
+
+  RecipesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: recipeId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: recipeId
+          KeyType: HASH
+
+  AndaazHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        MaxAge: 600
+
+  AgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: agent.handler.lambda_handler
+      MemorySize: 512
+      Timeout: 120
+      Layers:
+        - !Ref StrandsLayerArn
+      Environment:
+        Variables:
+          APP_MODE: aws
+          STT_PROVIDER: !Ref SttProvider
+          BUCKET_NAME: !Ref AudioBucket
+          TABLE_NAME: !Ref RecipesTable
+          MODEL_PROVIDER: bedrock
+          MODEL_ID: !Ref ModelId
+          SARVAM_API_KEY: !Ref SarvamApiKey
+          SARVAM_STT_MODEL: !Ref SarvamSttModel
+          GROQ_API_KEY: !Ref GroqApiKey
+          WHISPER_MODEL: !Ref WhisperModel
+          ENABLE_SUPPORT_JUDGE: "true"
+          MAX_UPLOAD_MB: !Ref MaxUploadMb
+          MAX_DURATION_SEC: !Ref MaxDurationSec
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: DynamoDBAgentAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt RecipesTable.Arn
+            - Sid: S3AudioReadAccess
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${AudioBucket.Arn}/uploads/*"
+            - Sid: S3TranscriptStoreAccess
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${AudioBucket.Arn}/transcripts/*"
+            - Sid: BedrockNovaInvoke
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                - "arn:aws:bedrock:*::foundation-model/*"
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: api.app.lambda_handler
+      MemorySize: 256
+      Timeout: 15
+      Environment:
+        Variables:
+          APP_MODE: aws
+          STT_PROVIDER: !Ref SttProvider
+          BUCKET_NAME: !Ref AudioBucket
+          TABLE_NAME: !Ref RecipesTable
+          AGENT_FUNCTION_NAME: !Ref AgentFunction
+          LANGUAGES: !Ref Languages
+          MODEL_ID: !Ref ModelId
+          SARVAM_API_KEY: !Ref SarvamApiKey
+          SARVAM_STT_MODEL: !Ref SarvamSttModel
+          SARVAM_TRANSLATE_MODEL: !Ref SarvamTranslateModel
+          GROQ_API_KEY: !Ref GroqApiKey
+          WHISPER_MODEL: !Ref WhisperModel
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+          MAX_UPLOAD_MB: !Ref MaxUploadMb
+          MAX_DURATION_SEC: !Ref MaxDurationSec
+          PRESIGNED_UPLOAD_TTL: "900"
+          PRESIGNED_PLAYBACK_TTL: "3600"
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: DynamoDBRecipesAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt RecipesTable.Arn
+            - Sid: S3AudioUploadsAccess
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource: !Sub "${AudioBucket.Arn}/uploads/*"
+            - Sid: S3TranscriptDeleteAccess
+              Effect: Allow
+              Action:
+                - s3:DeleteObject
+              Resource: !Sub "${AudioBucket.Arn}/transcripts/*"
+            - Sid: InvokeAgentFunctionAsync
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt AgentFunction.Arn
+            - Sid: BedrockTranslateInvoke
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                - "arn:aws:bedrock:*::foundation-model/*"
+      Events:
+        CreateRecipe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes
+            Method: POST
+        ProcessRecipe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes/{id}/process
+            Method: POST
+        GetRecipe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes/{id}
+            Method: GET
+        DeleteRecipe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes/{id}
+            Method: DELETE
+        SubmitAnswer:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes/{id}/answers
+            Method: POST
+        TranscribeVoice:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /transcribe
+            Method: POST
+        TranslateText:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /translate
+            Method: POST
+        HealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /health
+            Method: GET
+
+Outputs:
+  ApiUrl:
+    Description: Base HTTP API URL (no trailing slash) for frontend/config.js
+    Value: !Sub "https://${AndaazHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  BucketName:
+    Description: Private S3 bucket storing uploaded audio and transcripts
+    Value: !Ref AudioBucket
+  TableName:
+    Description: DynamoDB table storing recipe records
+    Value: !Ref RecipesTable
+  ApiFunctionName:
+    Description: API Lambda function name
+    Value: !Ref ApiFunction
+  AgentFunctionName:
+    Description: Agent Lambda function name
+    Value: !Ref AgentFunction
