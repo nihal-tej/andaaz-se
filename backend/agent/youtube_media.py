@@ -51,13 +51,17 @@ def extract_youtube_id(url: str) -> Optional[str]:
 _FALLBACK_PLAYER_CLIENTS: tuple[Optional[str], ...] = (
     None,
     "android_vr",
+    "tv",
     "ios",
     "tv_embedded",
     "mweb",
 )
 
 
-def _base_ydl_opts(player_client: Optional[str] = None) -> dict[str, Any]:
+def _base_ydl_opts(
+    player_client: Optional[str] = None,
+    cookies_file: Optional[Path] = None,
+) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "noplaylist": True,
         "quiet": True,
@@ -68,21 +72,33 @@ def _base_ydl_opts(player_client: Optional[str] = None) -> dict[str, Any]:
     }
     if player_client:
         opts["extractor_args"] = {"youtube": {"player_client": [player_client]}}
-    cookies_file = os.environ.get("YT_COOKIES_FILE", "").strip()
-    if cookies_file and Path(cookies_file).is_file():
-        opts["cookiefile"] = cookies_file
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    if proxy:
+        opts["proxy"] = proxy
+    resolved_cookies = str(cookies_file) if cookies_file and cookies_file.is_file() else ""
+    if not resolved_cookies:
+        env_cookies = os.environ.get("YT_COOKIES_FILE", "").strip()
+        if env_cookies and Path(env_cookies).is_file():
+            resolved_cookies = env_cookies
+    if resolved_cookies:
+        opts["cookiefile"] = resolved_cookies
     cookies_browser = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
     return opts
 
 
-def _extract_youtube_info(yt_dlp: Any, canonical_url: str) -> tuple[dict[str, Any], Optional[str]]:
+def _extract_youtube_info(
+    yt_dlp: Any,
+    canonical_url: str,
+    *,
+    cookies_file: Optional[Path] = None,
+) -> tuple[dict[str, Any], Optional[str]]:
     """Fetches YouTube metadata, retrying with alternate player clients on bot/access blocks."""
     last_raw_err = ""
     for client in _FALLBACK_PLAYER_CLIENTS:
         try:
-            with yt_dlp.YoutubeDL(_base_ydl_opts(client)) as ydl:
+            with yt_dlp.YoutubeDL(_base_ydl_opts(client, cookies_file=cookies_file)) as ydl:
                 info = ydl.extract_info(canonical_url, download=False) or {}
             return info, client
         except Exception as exc:
@@ -176,6 +192,7 @@ def download_youtube_media(
     max_duration_sec: float = MAX_YT_DURATION_SEC,
     max_bytes: Optional[int] = None,
     prefer_single_stream: bool = False,
+    cookies_file: Optional[Path] = None,
 ) -> tuple[Path, str, str]:
     """
     Validates a YouTube link, checks duration and optional file size limit, and downloads
@@ -196,7 +213,9 @@ def download_youtube_media(
     has_ffmpeg = bool(shutil.which("ffmpeg"))
 
     # 1. Inspect metadata before downloading
-    info, working_client = _extract_youtube_info(yt_dlp, canonical_url)
+    info, working_client = _extract_youtube_info(
+        yt_dlp, canonical_url, cookies_file=cookies_file
+    )
 
     title = str(info.get("title") or "").strip()
     duration = info.get("duration")
@@ -209,53 +228,59 @@ def download_youtube_media(
     out_template = str(output_dir / f"{recipe_id}.%(ext)s")
     last_err = "Download failed."
     downloaded_path: Optional[Path] = None
+    client_candidates = [working_client] + [
+        c for c in _FALLBACK_PLAYER_CLIENTS if c != working_client
+    ]
 
-    for fmt, merge_mp4, audio_ext in _format_attempts(has_ffmpeg, max_bytes, prefer_single_stream):
-        for leftover in output_dir.glob(f"{recipe_id}.*"):
-            leftover.unlink(missing_ok=True)
+    for client in client_candidates:
+        client_blocked = False
+        for fmt, merge_mp4, audio_ext in _format_attempts(has_ffmpeg, max_bytes, prefer_single_stream):
+            for leftover in output_dir.glob(f"{recipe_id}.*"):
+                leftover.unlink(missing_ok=True)
 
-        dl_opts = _base_ydl_opts(working_client)
-        dl_opts["format"] = fmt
-        dl_opts["outtmpl"] = out_template
-        if merge_mp4:
-            dl_opts["merge_output_format"] = "mp4"
-        elif audio_ext:
-            dl_opts["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": audio_ext,
-                    "preferredquality": "5",
-                }
-            ]
+            dl_opts = _base_ydl_opts(client, cookies_file=cookies_file)
+            dl_opts["format"] = fmt
+            dl_opts["outtmpl"] = out_template
+            if merge_mp4:
+                dl_opts["merge_output_format"] = "mp4"
+            elif audio_ext:
+                dl_opts["postprocessors"] = [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": audio_ext,
+                        "preferredquality": "5",
+                    }
+                ]
 
-        try:
-            with yt_dlp.YoutubeDL(dl_opts) as ydl:
-                ydl.download([canonical_url])
-        except Exception as exc:
-            last_err = str(exc).splitlines()[-1] if str(exc) else type(exc).__name__
-            if _is_bot_or_access_block(str(exc)):
-                for leftover in output_dir.glob(f"{recipe_id}.*"):
-                    leftover.unlink(missing_ok=True)
-                raise RuntimeError(
-                    "YouTube blocked automated download for this video from this server. "
-                    "Please upload the clip file directly or run in Local Mode."
-                ) from exc
-            continue
+            try:
+                with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                    ydl.download([canonical_url])
+            except Exception as exc:
+                last_err = str(exc).splitlines()[-1] if str(exc) else type(exc).__name__
+                if _is_bot_or_access_block(str(exc)):
+                    client_blocked = True
+                    break
+                continue
 
-        matches = sorted(output_dir.glob(f"{recipe_id}.*"))
-        if not matches:
-            continue
-        candidate = output_dir / f"{recipe_id}.mp4"
-        if not candidate.is_file():
-            candidate = matches[0]
-        if max_bytes and candidate.stat().st_size > max_bytes:
-            size_mb = round(candidate.stat().st_size / (1024 * 1024), 1)
-            limit_mb = int(max_bytes // (1024 * 1024))
-            candidate.unlink(missing_ok=True)
-            last_err = f"YouTube media ({size_mb} MB) exceeds {limit_mb} MB limit."
-            continue
-        downloaded_path = candidate
-        break
+            matches = sorted(output_dir.glob(f"{recipe_id}.*"))
+            if not matches:
+                continue
+            candidate = output_dir / f"{recipe_id}.mp4"
+            if not candidate.is_file():
+                candidate = matches[0]
+            if max_bytes and candidate.stat().st_size > max_bytes:
+                size_mb = round(candidate.stat().st_size / (1024 * 1024), 1)
+                limit_mb = int(max_bytes // (1024 * 1024))
+                candidate.unlink(missing_ok=True)
+                last_err = f"YouTube media ({size_mb} MB) exceeds {limit_mb} MB limit."
+                continue
+            downloaded_path = candidate
+            break
+
+        if downloaded_path is not None:
+            break
+        if not client_blocked:
+            break
 
     if downloaded_path is None:
         for leftover in output_dir.glob(f"{recipe_id}.*"):

@@ -65,6 +65,15 @@ Parameters:
     MinValue: 30
     MaxValue: 600
     Description: Maximum allowed audio duration in seconds (default 6 minutes).
+  YtCookiesS3Key:
+    Type: String
+    Default: "config/yt_cookies.txt"
+    Description: Optional S3 key inside AudioBucket holding YouTube cookies.txt for AgentFunction.
+  YtProxy:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional HTTP/SOCKS proxy URL for YouTube downloads in AgentFunction.
 
 Globals:
   Function:
@@ -195,6 +204,8 @@ Resources:
           ENABLE_SUPPORT_JUDGE: "true"
           MAX_UPLOAD_MB: !Ref MaxUploadMb
           MAX_DURATION_SEC: !Ref MaxDurationSec
+          YT_COOKIES_S3_KEY: !Ref YtCookiesS3Key
+          YT_PROXY: !Ref YtProxy
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -217,6 +228,11 @@ Resources:
                 - s3:GetObject
                 - s3:PutObject
               Resource: !Sub "${AudioBucket.Arn}/transcripts/*"
+            - Sid: S3ConfigAccess
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${AudioBucket.Arn}/config/*"
             - Sid: BedrockNovaInvoke
               Effect: Allow
               Action:

@@ -287,6 +287,26 @@ def _save_recipe_item(
     table.put_item(Item=item)
 
 
+def _maybe_fetch_yt_cookies(bucket: str, out_dir: Path, s3_client: Any = None) -> Optional[Path]:
+    """Downloads optional YouTube cookies.txt from S3 into out_dir if configured/present."""
+    if not bucket:
+        return None
+    cookies_key = os.environ.get("YT_COOKIES_S3_KEY", "config/yt_cookies.txt").strip().lstrip("/")
+    if not cookies_key:
+        return None
+    client = s3_client or _get_s3()
+    try:
+        obj = client.get_object(Bucket=bucket, Key=cookies_key)
+        raw = obj["Body"].read()
+    except Exception:
+        return None
+    if not raw or not raw.strip():
+        return None
+    dest = out_dir / "yt_cookies.txt"
+    dest.write_bytes(raw)
+    return dest
+
+
 def _update_stage(table: Any, recipe_id: str, status: str, title: str) -> None:
     table.update_item(
         Key={"recipeId": recipe_id},
@@ -387,13 +407,16 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             max_mb = int(os.environ.get("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB)))
             max_bytes = max_mb * 1024 * 1024
             with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                cookies_path = _maybe_fetch_yt_cookies(bucket, tmp_path)
                 media_path, dl_title, canonical_url = download_youtube_media(
                     youtube_url,
-                    Path(tmpdir),
+                    tmp_path,
                     recipe_id,
                     max_duration_sec=MAX_DURATION_SEC,
                     max_bytes=max_bytes,
                     prefer_single_stream=not shutil.which("ffmpeg"),
+                    cookies_file=cookies_path,
                 )
                 youtube_url = canonical_url
                 if dl_title:

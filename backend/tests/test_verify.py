@@ -928,3 +928,119 @@ def test_sarvam_mp4_mime_type_and_aws_storage_upload_headers(monkeypatch):
     assert "x-ms-blob-type" not in seen_put_headers
     assert lang == "en"
     assert data["status"] == "COMPLETED"
+
+
+def test_draft_recipe_coerces_null_and_string_is_cooking_audio():
+    d_null = DraftRecipe.model_validate({"isCookingAudio": None, "ingredients": [], "steps": []})
+    d_false_str = DraftRecipe.model_validate({"isCookingAudio": "false", "ingredients": [], "steps": []})
+    d_zero = DraftRecipe.model_validate({"isCookingAudio": "0", "ingredients": [], "steps": []})
+    d_true_str = DraftRecipe.model_validate({"isCookingAudio": "true", "ingredients": [], "steps": []})
+    assert d_null.isCookingAudio is True
+    assert d_false_str.isCookingAudio is False
+    assert d_zero.isCookingAudio is False
+    assert d_true_str.isCookingAudio is True
+
+
+def test_boto3_fallback_rejects_echoed_json_schema(monkeypatch):
+    import json
+
+    class SchemaEchoClient:
+        def converse(self, **_kwargs):
+            return {
+                "output": {
+                    "message": {
+                        "content": [
+                            {"text": json.dumps({"$defs": {}, "properties": {}, "title": "DraftRecipe", "type": "object"})}
+                        ]
+                    }
+                }
+            }
+
+    monkeypatch.setattr(extract_mod, "_get_bedrock_client", lambda _region: SchemaEchoClient())
+    with pytest.raises(ValueError, match="echoed JSON schema"):
+        extract_mod._extract_with_boto3_fallback("prompt", "fake-model", "ap-south-1")
+
+
+def test_youtube_media_opts_and_download_client_fallback(monkeypatch, tmp_path):
+    import sys
+    import types
+    from agent import youtube_media as ym
+
+    cookie_path = tmp_path / "cookies.txt"
+    cookie_path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    monkeypatch.setenv("YT_PROXY", "http://127.0.0.1:8888")
+
+    opts = ym._base_ydl_opts("android_vr", cookies_file=cookie_path)
+    assert opts["proxy"] == "http://127.0.0.1:8888"
+    assert opts["cookiefile"] == str(cookie_path)
+    assert opts["extractor_args"] == {"youtube": {"player_client": ["android_vr"]}}
+
+    seen_clients = []
+
+    class FakeYDL:
+        def __init__(self, ydl_opts):
+            self.ydl_opts = ydl_opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"title": "Aloo Snacks", "duration": 36}
+
+        def download(self, urls):
+            client = (
+                self.ydl_opts.get("extractor_args", {})
+                .get("youtube", {})
+                .get("player_client", [None])[0]
+            )
+            seen_clients.append(client)
+            if client is None:
+                raise RuntimeError("ERROR: [youtube] uo0zA96Ozu8: Sign in to confirm you're not a bot.")
+            out = tmp_path / "rec123.mp4"
+            out.write_bytes(b"fake-video-bytes")
+
+    fake_mod = types.SimpleNamespace(YoutubeDL=FakeYDL)
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_mod)
+
+    media_path, title, canonical = ym.download_youtube_media(
+        "https://youtube.com/shorts/uo0zA96Ozu8",
+        tmp_path,
+        "rec123",
+        cookies_file=cookie_path,
+    )
+    assert media_path == tmp_path / "rec123.mp4"
+    assert title == "Aloo Snacks"
+    assert canonical == "https://youtu.be/uo0zA96Ozu8"
+    assert seen_clients == [None, "android_vr"]
+
+
+def test_handler_maybe_fetch_yt_cookies(monkeypatch, tmp_path):
+    from agent import handler
+
+    class FakeBody:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+    class FakeS3Present:
+        def get_object(self, Bucket, Key):
+            assert Bucket == "my-bucket"
+            assert Key == "config/yt_cookies.txt"
+            return {"Body": FakeBody(b"# Netscape\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n")}
+
+    class FakeS3Missing:
+        def get_object(self, Bucket, Key):
+            raise FileNotFoundError("NoSuchKey")
+
+    monkeypatch.delenv("YT_COOKIES_S3_KEY", raising=False)
+    fetched = handler._maybe_fetch_yt_cookies("my-bucket", tmp_path, s3_client=FakeS3Present())
+    assert fetched is not None and fetched.is_file()
+    assert ".youtube.com" in fetched.read_text(encoding="utf-8")
+
+    missing = handler._maybe_fetch_yt_cookies("my-bucket", tmp_path, s3_client=FakeS3Missing())
+    assert missing is None

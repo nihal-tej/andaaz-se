@@ -160,6 +160,24 @@ def _sarvam_headers(api_key: str) -> dict[str, str]:
     return {"api-subscription-key": api_key}
 
 
+def _format_sarvam_http_error(exc: urllib.error.HTTPError, api_label: str) -> str:
+    if exc.code in {401, 403}:
+        return "Sarvam AI authentication failed (check SARVAM_API_KEY)."
+    if exc.code == 429:
+        return "Sarvam AI rate limit reached. Try again shortly."
+    detail = ""
+    try:
+        err_raw = exc.read().decode("utf-8", "replace")
+        err_obj = json.loads(err_raw) if err_raw.strip().startswith("{") else {}
+        err_inner = err_obj.get("error") if isinstance(err_obj, dict) else None
+        msg = err_inner.get("message") if isinstance(err_inner, dict) else err_obj.get("detail")
+        if msg:
+            detail = f": {str(msg).strip()[:160]}"
+    except Exception:
+        detail = ""
+    return f"{api_label} returned HTTP {exc.code}{detail}"
+
+
 def _resolve_sarvam_lang(detected_raw: Optional[str], requested: str) -> str:
     if requested in {"en", "hi", "te"}:
         return requested
@@ -214,11 +232,7 @@ def call_sarvam_rest_stt(
         with urllib.request.urlopen(req, timeout=45) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if exc.code in {401, 403}:
-            raise RuntimeError("Sarvam AI authentication failed (check SARVAM_API_KEY).") from exc
-        if exc.code == 429:
-            raise RuntimeError("Sarvam AI rate limit reached. Try again shortly.") from exc
-        raise RuntimeError(f"Sarvam AI STT returned HTTP {exc.code}.") from exc
+        raise RuntimeError(_format_sarvam_http_error(exc, "Sarvam AI STT")) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError("Could not reach Sarvam AI API.") from exc
 
@@ -523,21 +537,7 @@ def transcribe_long_sarvam(
         return sarvam_batch_to_transcribe_json(sarvam_result, job_name, requested_lang=language)
 
     except urllib.error.HTTPError as exc:
-        if exc.code in {401, 403}:
-            raise RuntimeError("Sarvam AI authentication failed (check SARVAM_API_KEY).") from exc
-        if exc.code == 429:
-            raise RuntimeError("Sarvam AI rate limit reached. Try again shortly.") from exc
-        detail = ""
-        try:
-            err_raw = exc.read().decode("utf-8", "replace")
-            err_obj = json.loads(err_raw) if err_raw.strip().startswith("{") else {}
-            err_inner = err_obj.get("error") if isinstance(err_obj, dict) else None
-            msg = err_inner.get("message") if isinstance(err_inner, dict) else err_obj.get("detail")
-            if msg:
-                detail = f": {str(msg).strip()[:160]}"
-        except Exception:
-            detail = ""
-        raise RuntimeError(f"Sarvam AI Batch STT returned HTTP {exc.code}{detail}") from exc
+        raise RuntimeError(_format_sarvam_http_error(exc, "Sarvam AI Batch STT")) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError("Could not reach Sarvam AI Batch API.") from exc
 

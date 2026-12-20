@@ -194,11 +194,36 @@ def _extract_with_strands(
         max_tokens=DEFAULT_MAX_TOKENS,
         boto_client_config=_get_bedrock_config(),
     )
-    agent = Agent(
-        model=model,
-        system_prompt=SYSTEM_PROMPT,
-        callback_handler=None,
-    )
+    hooks: list[Any] = []
+    try:
+        from strands.hooks import BeforeModelCallEvent, HookProvider
+
+        class _MaxModelCallsHook(HookProvider):
+            def __init__(self, limit: int = 4) -> None:
+                self.limit = limit
+                self.count = 0
+
+            def register_hooks(self, registry: Any, **_kwargs: Any) -> None:
+                registry.add_callback(BeforeModelCallEvent, self._on_before_model)
+
+            def _on_before_model(self, _event: Any) -> None:
+                self.count += 1
+                if self.count > self.limit:
+                    raise RuntimeError("Strands structured-output retry limit exceeded.")
+
+        hooks.append(_MaxModelCallsHook(limit=4))
+    except Exception:
+        hooks = []
+
+    agent_kwargs: dict[str, Any] = {
+        "model": model,
+        "system_prompt": SYSTEM_PROMPT,
+        "callback_handler": None,
+    }
+    if hooks:
+        agent_kwargs["hooks"] = hooks
+
+    agent = Agent(**agent_kwargs)
     result = agent(prompt, structured_output_model=DraftRecipe)
     if result.structured_output is None:
         raise ValueError("Strands agent returned empty structured_output")
@@ -215,11 +240,14 @@ def _extract_with_boto3_fallback(
     or structured-output tool call fails in deployment.
     """
     client = _get_bedrock_client(region_name)
-    schema_hint = json.dumps(DraftRecipe.model_json_schema(), indent=2)
     full_prompt = (
         f"{prompt}\n\n"
-        "Return ONLY valid JSON matching this Pydantic schema (no markdown fences, no commentary):\n"
-        f"{schema_hint}"
+        "Return ONLY valid JSON matching this exact structure (no markdown fences, no commentary, no JSON Schema):\n"
+        '{"title": string, "isCookingAudio": boolean, '
+        '"ingredients": [{"name": string, "quantity": string|null, "heardAs": string, "segmentId": integer}], '
+        '"steps": [{"text": string, "quote": string, "segmentId": integer, "cue": string|null}], '
+        '"questions": [{"text": string, "relatedItem": string|null}]}\n'
+        "Every ingredient MUST copy a non-empty verbatim `heardAs` phrase and every step MUST copy a non-empty verbatim `quote` from the matching segment."
     )
 
     response = client.converse(
@@ -239,7 +267,10 @@ def _extract_with_boto3_fallback(
         raise ValueError("Bedrock Converse returned no text content blocks")
 
     json_str = _extract_json_object("\n".join(text_parts))
-    return DraftRecipe.model_validate_json(json_str)
+    parsed = json.loads(json_str)
+    if isinstance(parsed, dict) and "$defs" in parsed and "properties" in parsed and "ingredients" not in parsed:
+        raise ValueError("Bedrock Converse echoed JSON schema instead of recipe data")
+    return DraftRecipe.model_validate(parsed)
 
 
 def call_extractor(

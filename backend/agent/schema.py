@@ -52,6 +52,24 @@ def _coerce_list(value: Any) -> Any:
     return value
 
 
+def _coerce_bool(value: Any, *, default: bool = True) -> bool:
+    """Coerces null or string booleans from small LLMs without failing structured output."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = _clean_text(value).lower()
+    if text in _NULL_STRINGS:
+        return default
+    if text in {"false", "no", "n", "0"}:
+        return False
+    if text in {"true", "yes", "y", "1"}:
+        return True
+    return default
+
+
 def _coerce_optional_int(value: Any) -> Optional[int]:
     """Safely coerces LLM segmentId values (e.g. null, '2', '[segmentId=2]') without crashing validation."""
     if value is None or isinstance(value, bool):
@@ -208,6 +226,11 @@ class DraftRecipe(BaseModel):
     @classmethod
     def _normalize_title(cls, v: Any) -> str:
         return _clean_optional_text(v) or "Untitled Recipe"
+
+    @field_validator("isCookingAudio", mode="before")
+    @classmethod
+    def _normalize_is_cooking(cls, v: Any) -> bool:
+        return _coerce_bool(v, default=True)
 
     @field_validator("ingredients", "steps", "questions", mode="before")
     @classmethod
