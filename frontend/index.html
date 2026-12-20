@@ -63,7 +63,6 @@
             <option value="all" selected>All languages</option>
             <option value="en">English</option>
             <option value="hi">Hindi (हिन्दी)</option>
-            <option value="te">Telugu (తెలుగు)</option>
           </select>
         </div>
       </div>
@@ -89,10 +88,9 @@
         <div class="lang-row">
           <label for="language-select"><strong>Spoken Language:</strong></label>
           <select id="language-select">
-            <option value="auto" selected>Auto-detect (English / Hindi / Telugu)</option>
+            <option value="auto" selected>Auto-detect (English / Hindi)</option>
             <option value="en">English</option>
             <option value="hi">Hindi (हिन्दी)</option>
-            <option value="te">Telugu (తెలుగు)</option>
           </select>
         </div>
 
@@ -190,14 +188,13 @@
         <div class="questions-header">
           <div>
             <h3>Questions for the Cook</h3>
-            <p class="muted">Listen to each question and answer by typing or speaking in English, Hindi, or Telugu.</p>
+            <p class="muted">Listen to each question and answer by typing or speaking in English or Hindi.</p>
           </div>
           <div class="voice-controls">
             <select id="qa-language-select" class="filter-select" aria-label="Voice language for questions">
-              <option value="auto">Auto (EN / HI / TE)</option>
+              <option value="auto">Auto (EN / HI)</option>
               <option value="en">English</option>
               <option value="hi">Hindi (हिन्दी)</option>
-              <option value="te">Telugu (తెలుగు)</option>
             </select>
             <button type="button" id="read-all-btn" class="btn btn-ghost btn-with-icon" onclick="readAllQuestions()">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

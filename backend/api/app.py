@@ -11,11 +11,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from pydantic import BaseModel
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 from agent.extract import (
     DEFAULT_MODEL_ID,
@@ -31,6 +34,7 @@ from api.transcribe_local import (
     SUPPORTED_LANGUAGES,
     get_audio_duration,
     transcribe_audio_to_aws_json,
+    transcribe_voice_clip_sarvam,
 )
 from api.video_local import (
     DEFAULT_VISION_MODEL,
@@ -365,6 +369,7 @@ def _run_pipeline_sync(
             return
 
         visual_by_seg = {}
+        video_is_cooking: Optional[bool] = None
         if (
             media_path is not None
             and PROVIDER == "ollama"
@@ -378,7 +383,7 @@ def _run_pipeline_sync(
                     audioKey=audio_key,
                 )
             )
-            visual_by_seg = analyze_video_segments(
+            visual_by_seg, video_is_cooking = analyze_video_segments(
                 transcribe_data, media_path, FRAMES_DIR, recipe_id
             )
 
@@ -403,12 +408,45 @@ def _run_pipeline_sync(
         )
         verified_recipe: Recipe = result.recipe if hasattr(result, "recipe") else result
 
-        # Guard 2: Only label as non-recipe when the model explicitly says it is not cooking audio
+        # Guard 2: Joint audio + video (VLM) recipe decision with clear mismatch reporting
         err_lower = (verified_recipe.errorMessage or "").lower()
         flagged_by_model = verified_recipe.status == "FAILED" and any(
             kw in err_lower for kw in ("cooking", "recipe", "food", "not a")
         )
-        if flagged_by_model:
+        audio_is_cooking = not flagged_by_model
+
+        if video_is_cooking is not None and audio_is_cooking != video_is_cooking:
+            _log_event(
+                recipe_id,
+                "rejected_mismatch",
+                audioIsCooking=audio_is_cooking,
+                videoIsCooking=video_is_cooking,
+            )
+            if audio_is_cooking and not video_is_cooking:
+                mismatch_msg = (
+                    "Audio/video mismatch: the audio mentions cooking, but the video frames "
+                    "do not appear to show a recipe. Please upload a matching recipe video."
+                )
+            else:
+                mismatch_msg = (
+                    "Audio/video mismatch: the video appears to show cooking, but the audio "
+                    "does not contain recipe instructions. Please upload a video with clear spoken recipe steps."
+                )
+            _save_not_recipe(recipe_id, audio_key, mismatch_msg, media_path=media_path)
+            return
+
+        if not audio_is_cooking and video_is_cooking is False:
+            _log_event(recipe_id, "rejected_not_recipe", audioIsCooking=False, videoIsCooking=False)
+            _save_not_recipe(
+                recipe_id,
+                audio_key,
+                "Neither the audio nor the video appears to be a recipe. Please upload a recipe video.",
+                media_path=media_path,
+            )
+            return
+
+        if not audio_is_cooking:
+            _log_event(recipe_id, "rejected_not_recipe", audioIsCooking=False, videoIsCooking=video_is_cooking)
             _save_not_recipe(recipe_id, audio_key, NOT_RECIPE_MESSAGE, media_path=media_path)
             return
 
@@ -483,9 +521,11 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "provider": PROVIDER,
         "model": MODEL_ID,
+        "sttProvider": "sarvam",
         "visionModel": os.environ.get("OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL)
         if PROVIDER == "ollama"
         else None,
+        "translationProvider": "sarvam" if os.environ.get("SARVAM_API_KEY", "").strip() else PROVIDER,
         "languages": list(SUPPORTED_LANGUAGES.keys()),
     }
 
@@ -581,7 +621,7 @@ async def create_recipe(
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
         raise HTTPException(
             status_code=400,
-            detail="Only English (en), Hindi (hi), and Telugu (te) are supported.",
+            detail="Only English (en) and Hindi (hi) are supported.",
         )
 
     yt_clean = (youtube_url or "").strip() or None
@@ -673,13 +713,14 @@ async def create_recipe(
 async def transcribe_voice_clip(
     audio: UploadFile = File(...),
     language: str = Form(default="auto"),
+    mode: str = Form(default="transcribe"),
 ) -> dict[str, Any]:
-    """Transcribes a short voice search query or spoken question answer via local Whisper."""
+    """Transcribes a short voice search query or spoken answer via Sarvam AI (Hindi/English)."""
     lang_clean = (language or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
         raise HTTPException(
             status_code=400,
-            detail="Only English (en), Hindi (hi), and Telugu (te) are supported.",
+            detail="Only English (en) and Hindi (hi) are supported.",
         )
 
     suffix = Path(audio.filename or "voice.webm").suffix.lower() or ".webm"
@@ -689,14 +730,16 @@ async def transcribe_voice_clip(
             tmp_path = Path(tmp.name)
             while chunk := await audio.read(1024 * 1024):
                 tmp.write(chunk)
-        transcribe_data, resolved_lang = transcribe_audio_to_aws_json(
-            tmp_path, job_name="voice-query", language=lang_clean
+
+        text, resolved_lang = transcribe_voice_clip_sarvam(
+            tmp_path, language=lang_clean, mode=mode
         )
-        text = _extract_transcript_text(transcribe_data)
         return {
             "text": text,
             "language": resolved_lang,
             "languageLabel": SUPPORTED_LANGUAGES.get(resolved_lang),
+            "provider": "sarvam",
+            "translated": mode == "translate",
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -707,26 +750,74 @@ async def transcribe_voice_clip(
             tmp_path.unlink(missing_ok=True)
 
 
+_SARVAM_LANG_MAP = {
+    "en": "en-IN",
+    "hi": "hi-IN",
+}
+
+
+def _translate_with_sarvam(text: str, target_lang: str, api_key: str) -> Optional[str]:
+    import httpx
+
+    target_code = _SARVAM_LANG_MAP.get(target_lang)
+    if not target_code:
+        return None
+    # Sarvam mayura:v1 supports up to 1000 chars per request
+    snippet = text[:1000]
+    timeout = httpx.Timeout(connect=30.0, read=45.0, write=30.0, pool=30.0)
+    transport = httpx.HTTPTransport(local_address="0.0.0.0", retries=2)
+    with httpx.Client(timeout=timeout, transport=transport) as client:
+        resp = client.post(
+            "https://api.sarvam.ai/translate",
+            headers={
+                "api-subscription-key": api_key,
+                "Content-Type": "application/json",
+            },
+            json={
+                "input": snippet,
+                "source_language_code": "auto",
+                "target_language_code": target_code,
+                "model": os.environ.get("SARVAM_TRANSLATE_MODEL", "mayura:v1"),
+                "mode": "colloquial",
+                "enable_preprocessing": True,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    translated = str(data.get("translated_text") or "").strip()
+    return translated or None
+
+
 @app.post("/api/translate")
 def translate_text(payload: TranslateRequest) -> dict[str, Any]:
-    """Translates text into English, Hindi, or Telugu using local Ollama."""
+    """Translates text into English, Hindi, or Telugu using Sarvam AI (preferred) or local Ollama."""
     text = (payload.text or "").strip()
     lang = (payload.targetLang or "en").strip().lower()
     if not text or lang not in SUPPORTED_LANGUAGES:
         raise HTTPException(
             status_code=400,
-            detail="Provide text and a supported targetLang (en, hi, or te).",
+            detail="Provide text and a supported targetLang (en or hi).",
         )
-    # Skip LLM only when target is English, text is pure ASCII, and force is not requested
+    # Skip translation only when target is English, text is pure ASCII, and force is not requested
     if lang == "en" and text.isascii() and not payload.force:
-        return {"text": text, "language": "en"}
+        return {"text": text, "language": "en", "provider": "passthrough"}
 
     cache_key = (lang, text)
     if cache_key in _TRANSLATION_CACHE:
-        return {"text": _TRANSLATION_CACHE[cache_key], "language": lang}
+        return {"text": _TRANSLATION_CACHE[cache_key], "language": lang, "provider": "cache"}
+
+    sarvam_key = os.environ.get("SARVAM_API_KEY", "").strip()
+    if sarvam_key:
+        try:
+            translated = _translate_with_sarvam(text, lang, sarvam_key)
+            if translated:
+                _TRANSLATION_CACHE[cache_key] = translated
+                return {"text": translated, "language": lang, "provider": "sarvam"}
+        except Exception as exc:
+            logger.warning("Sarvam translation failed (%s); falling back to local model", type(exc).__name__)
 
     if PROVIDER != "ollama":
-        return {"text": text, "language": lang}
+        return {"text": text, "language": lang, "provider": "fallback"}
 
     import httpx
     import ollama
@@ -734,14 +825,14 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
     lang_name = SUPPORTED_LANGUAGES[lang]
     if lang == "en":
         system_prompt = (
-            "Translate the following spoken cooking answer (which may be in Hindi, Telugu, Hinglish, "
-            "Tenglish, or English) into concise, clear English (e.g. '2 tbsp', '10 minutes', 'a pinch'). "
-            "Return ONLY the English text, nothing else."
+            "The user ONLY speaks Hindi or English (including mixed Hinglish). "
+            "Translate the following spoken cooking answer into concise, clear English (e.g. '2 tbsp', '10 minutes', 'a pinch'). "
+            "Do not interpret words as any other language. Return ONLY the English text, nothing else."
         )
     else:
-        script_hint = "Devanagari script" if lang == "hi" else "Telugu script"
         system_prompt = (
-            f"Translate the following cooking question into natural, friendly {lang_name} ({script_hint}). "
+            "The user ONLY speaks Hindi or English. "
+            "Translate the following cooking question into natural, friendly Hindi (Devanagari script). "
             "Keep any quoted original phrase inside quotes as-is. Return ONLY the translated question, nothing else."
         )
 
@@ -761,9 +852,9 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
         msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
         translated = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")).strip()
         if not translated:
-            return {"text": text, "language": lang}
+            return {"text": text, "language": lang, "provider": "fallback"}
         _TRANSLATION_CACHE[cache_key] = translated
-        return {"text": translated, "language": lang}
+        return {"text": translated, "language": lang, "provider": "ollama"}
     except Exception as exc:
         logger.warning("Translation failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail=f"Could not translate to {lang_name}.")

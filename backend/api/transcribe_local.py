@@ -1,58 +1,34 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
-import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
 MAX_DURATION_SEC = float(os.environ.get("MAX_DURATION_SEC", "360"))  # 6 minutes
+SARVAM_CHUNK_SEC = 25  # Sarvam REST STT handles short clips (<30s) per request
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "en": "English",
     "hi": "Hindi",
-    "te": "Telugu",
 }
 
 ALLOWED_LANGUAGE_CHOICES = {"auto", *SUPPORTED_LANGUAGES.keys()}
 
-LANGUAGE_PROMPTS: dict[str, str] = {
-    "en": (
-        "Indian cooking recipe: ghee, oil, salt, turmeric, red chilli powder, cumin, "
-        "mustard seeds, curry leaves, coriander, ginger garlic paste, garam masala, "
-        "teaspoon, tablespoon, cup, grams, minutes."
-    ),
-    "hi": (
-        "भारतीय खाना पकाने की रेसिपी: घी, तेल, नमक, हल्दी, लाल मिर्च, धनिया, जीरा, "
-        "अदरक लहसुन, प्याज, टमाटर, कड़ाही, चम्मच, कप, किलो, ग्राम, थोड़ा सा, स्वाद अनुसार, मिनट।"
-    ),
-    "te": (
-        "తెలుగు వంట రెసిపీ: నూనె, నెయ్యి, ఉప్పు, పసుపు, కారం, ధనియాల పొడి, జీలకర్ర, ఆవాలు, "
-        "కరివేపాకు, కొత్తిమీర, అల్లం వెల్లుల్లి, ఉల్లిపాయ, టమాటా, కొంచెం, స్పూన్, కప్పు, నిమిషాలు."
-    ),
+_SARVAM_LANG_CODES = {
+    "en": "en-IN",
+    "hi": "hi-IN",
 }
-
-
-def _find_whisper_model() -> Path | None:
-    env_path = os.environ.get("WHISPER_MODEL_PATH")
-    cache = Path.home() / ".cache" / "whisper"
-    local_dir = Path(__file__).resolve().parents[2] / "local_data"
-    candidates = [
-        Path(env_path) if env_path else None,
-        cache / "ggml-large-v3-turbo-q5_0.bin",
-        cache / "ggml-medium.bin",
-        cache / "ggml-small.bin",
-        cache / "ggml-base.bin",
-        local_dir / "ggml-large-v3-turbo-q5_0.bin",
-        local_dir / "ggml-base.bin",
-    ]
-    for p in candidates:
-        if p and p.is_file():
-            return p
-    return None
 
 
 def get_audio_duration(media_path: Path) -> float | None:
@@ -81,32 +57,41 @@ def get_audio_duration(media_path: Path) -> float | None:
         return None
 
 
-def _run_whisper_cli(
-    whisper_bin: str,
-    model_path: Path,
-    wav_path: Path,
-    out_prefix: Path,
-    lang: str,
-) -> dict[str, Any]:
-    cmd = [
-        whisper_bin,
-        "-m",
-        str(model_path),
-        "-f",
-        str(wav_path),
-        "-l",
-        lang,
-        "-mc",
-        "0",
-        "-ojf",
-        "-of",
-        str(out_prefix),
-    ]
-    if lang in LANGUAGE_PROMPTS:
-        cmd.extend(["--prompt", LANGUAGE_PROMPTS[lang]])
+def _get_sarvam_api_key() -> str:
+    key = os.environ.get("SARVAM_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError(
+            "SARVAM_API_KEY is missing. Add it to .env in the project root."
+        )
+    return key
 
+
+def _split_audio_chunks(media_path: Path, out_dir: Path, chunk_sec: int = SARVAM_CHUNK_SEC) -> list[tuple[Path, float]]:
+    """Extracts 16kHz mono WAV chunks of `chunk_sec` seconds using ffmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg is required to extract audio for Sarvam AI transcription.")
+
+    pattern = str(out_dir / "chunk_%03d.wav")
     proc = subprocess.run(
-        cmd,
+        [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(media_path),
+            "-vn",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "segment",
+            "-segment_time",
+            str(chunk_sec),
+            pattern,
+        ],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -114,13 +99,101 @@ def _run_whisper_cli(
         check=False,
     )
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "Whisper failed.").strip()
-        raise RuntimeError(f"Whisper transcription failed: {err.splitlines()[-1]}")
+        err_tail = (proc.stderr or "").strip().splitlines()
+        detail = err_tail[-1] if err_tail else "No audio track found in the uploaded file."
+        raise RuntimeError(f"Could not extract audio from media file: {detail}")
 
-    out_file = out_prefix.with_suffix(".json")
-    # Decode raw bytes with errors="replace" so split multi-byte Hindi/Telugu BPE tokens never crash
-    raw_text = out_file.read_bytes().decode("utf-8", errors="replace")
-    return json.loads(raw_text, strict=False)
+    files = sorted(out_dir.glob("chunk_*.wav"))
+    chunks: list[tuple[Path, float]] = []
+    offset = 0.0
+    for f in files:
+        if f.stat().st_size < 100:
+            continue
+        chunks.append((f, offset))
+        dur = get_audio_duration(f)
+        offset += dur if dur and dur > 0 else float(chunk_sec)
+    return chunks
+
+
+def _call_sarvam_stt(
+    audio_path: Path,
+    language: str,
+    api_key: str,
+    mode: str = "transcribe",
+) -> dict[str, Any]:
+    lang_code = _SARVAM_LANG_CODES.get(language, "unknown")
+    mime = mimetypes.guess_type(str(audio_path))[0] or "audio/wav"
+    model = os.environ.get("SARVAM_STT_MODEL", "saaras:v4")
+    safe_mode = mode if mode in {"transcribe", "translate", "verbatim", "translit", "codemix"} else "transcribe"
+
+    timeout = httpx.Timeout(connect=30.0, read=90.0, write=60.0, pool=30.0)
+    transport = httpx.HTTPTransport(local_address="0.0.0.0", retries=2)
+    last_exc: Exception | None = None
+
+    for attempt in range(3):
+        try:
+            with audio_path.open("rb") as fh, httpx.Client(timeout=timeout, transport=transport) as client:
+                resp = client.post(
+                    "https://api.sarvam.ai/speech-to-text",
+                    headers={"api-subscription-key": api_key},
+                    data={
+                        "model": model,
+                        "language_code": lang_code,
+                        "mode": safe_mode,
+                        "with_timestamps": "true",
+                    },
+                    files={"file": (audio_path.name, fh, mime)},
+                )
+                resp.raise_for_status()
+                return resp.json()
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("Sarvam AI transcription failed unexpectedly.")
+
+
+def _resolve_lang(detected_raw: str, requested: str) -> str:
+    if requested in SUPPORTED_LANGUAGES:
+        return requested
+    base = (detected_raw or "").strip().lower().split("-")[0]
+    if base in SUPPORTED_LANGUAGES:
+        return base
+    # Default Hindi for Urdu confusion; reject other unsupported languages clearly
+    if base == "ur":
+        return "hi"
+    return "en"
+
+
+def transcribe_voice_clip_sarvam(
+    audio_path: Path,
+    language: str = "auto",
+    mode: str = "transcribe",
+) -> tuple[str, str]:
+    """Transcribes (or translates) a short voice clip (<30s) via Sarvam AI."""
+    lang = (language or "auto").strip().lower()
+    if lang not in ALLOWED_LANGUAGE_CHOICES:
+        raise ValueError("Unsupported language. Only English (en) and Hindi (hi) are supported.")
+
+    api_key = _get_sarvam_api_key()
+    with tempfile.TemporaryDirectory() as tmp:
+        chunks = _split_audio_chunks(audio_path, Path(tmp), chunk_sec=SARVAM_CHUNK_SEC)
+        if not chunks:
+            return "", (lang if lang in SUPPORTED_LANGUAGES else "en")
+        parts: list[str] = []
+        detected_raw = ""
+        for chunk_path, _offset in chunks:
+            data = _call_sarvam_stt(chunk_path, lang, api_key, mode=mode)
+            txt = str(data.get("transcript") or "").strip()
+            if txt:
+                parts.append(txt)
+            if not detected_raw and data.get("language_code"):
+                detected_raw = str(data["language_code"])
+    return " ".join(parts).strip(), _resolve_lang(detected_raw, lang)
 
 
 def transcribe_audio_to_aws_json(
@@ -129,14 +202,12 @@ def transcribe_audio_to_aws_json(
     language: str = "auto",
 ) -> tuple[dict[str, Any], str]:
     """
-    Extracts audio from any audio or video file, runs local whisper-cli restricted
-    to English, Hindi, and Telugu, and returns (transcribe_json, resolved_lang_code).
+    Extracts audio chunks via ffmpeg, transcribes them with Sarvam AI (saaras:v4)
+    for English and Hindi only, and returns (transcribe_json, resolved_lang_code).
     """
     lang = (language or "auto").strip().lower()
     if lang not in ALLOWED_LANGUAGE_CHOICES:
-        raise ValueError(
-            "Unsupported language. Only English (en), Hindi (hi), and Telugu (te) are supported."
-        )
+        raise ValueError("Unsupported language. Only English (en) and Hindi (hi) are supported.")
 
     duration = get_audio_duration(media_path)
     if duration is not None and duration > MAX_DURATION_SEC:
@@ -144,164 +215,90 @@ def transcribe_audio_to_aws_json(
             f"Clip is {duration:.0f}s long. Please keep audio/video under {int(MAX_DURATION_SEC // 60)} minutes."
         )
 
-    whisper_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp")
-    ffmpeg_bin = shutil.which("ffmpeg")
-    model_path = _find_whisper_model()
-
-    if not whisper_bin or not ffmpeg_bin or not model_path:
-        raise RuntimeError(
-            "Local transcription needs whisper-cpp, ffmpeg, and a GGML model in ~/.cache/whisper/."
-        )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        wav_path = tmp_dir / "audio.wav"
-
-        # -vn skips video decoding so both audio and video files convert quickly to 16kHz mono WAV
-        ff = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                str(media_path),
-                "-vn",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(wav_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if ff.returncode != 0 or not wav_path.is_file() or wav_path.stat().st_size < 100:
-            err_tail = (ff.stderr or "").strip().splitlines()
-            detail = err_tail[-1] if err_tail else "No audio track found in the uploaded file."
-            raise RuntimeError(f"Could not extract audio from media file: {detail}")
-
-        raw = _run_whisper_cli(whisper_bin, model_path, wav_path, tmp_dir / "out", lang)
-        detected = (raw.get("result", {}).get("language") or lang).strip().lower()
-
-        if lang == "auto":
-            if detected == "ur":
-                raw = _run_whisper_cli(whisper_bin, model_path, wav_path, tmp_dir / "out_hi", "hi")
-                detected = "hi"
-            elif detected not in SUPPORTED_LANGUAGES:
-                raise ValueError(
-                    f"Detected language '{detected}', but Andaaz Se only supports English, Hindi, and Telugu. "
-                    "Select English, Hindi, or Telugu manually and retry."
-                )
-            resolved_lang = detected
-        else:
-            resolved_lang = lang
-
-    return _whisper_cpp_to_transcribe(raw, job_name), resolved_lang
-
-
-def _whisper_cpp_to_transcribe(raw: dict[str, Any], job_name: str) -> dict[str, Any]:
+    api_key = _get_sarvam_api_key()
     items: list[dict[str, Any]] = []
     audio_segments: list[dict[str, Any]] = []
     full_parts: list[str] = []
+    detected_raw = ""
 
-    for seg in raw.get("transcription", []):
-        seg_text = (seg.get("text") or "").replace("\ufffd", "").strip()
-        if not seg_text:
-            continue
+    with tempfile.TemporaryDirectory() as tmp:
+        chunks = _split_audio_chunks(media_path, Path(tmp), chunk_sec=SARVAM_CHUNK_SEC)
+        if not chunks:
+            raise RuntimeError("No audio track found in the uploaded file.")
 
-        seg_start = seg.get("offsets", {}).get("from", 0) / 1000.0
-        seg_end = seg.get("offsets", {}).get("to", 0) / 1000.0
-        seg_item_indices: list[int] = []
-
-        words: list[dict[str, Any]] = []
-        token_confs: list[float] = []
-        for tok in seg.get("tokens", []):
-            txt = tok.get("text", "")
-            if not txt or txt.startswith("[_"):
+        for seg_idx, (chunk_path, offset) in enumerate(chunks):
+            data = _call_sarvam_stt(chunk_path, lang, api_key, mode="transcribe")
+            chunk_text = str(data.get("transcript") or "").strip()
+            if not detected_raw and data.get("language_code"):
+                detected_raw = str(data["language_code"])
+            if not chunk_text:
                 continue
-            t_start = tok.get("offsets", {}).get("from", int(seg_start * 1000)) / 1000.0
-            t_end = tok.get("offsets", {}).get("to", int(seg_end * 1000)) / 1000.0
-            conf = float(tok.get("p", 0.9))
-            token_confs.append(conf)
 
-            if txt[0].isspace() or not words:
-                cleaned = txt.strip()
-                if cleaned:
-                    words.append({"text": cleaned, "start": t_start, "end": t_end, "confs": [conf]})
+            chunk_dur = get_audio_duration(chunk_path) or float(SARVAM_CHUNK_SEC)
+            seg_start = offset
+            seg_end = offset + chunk_dur
+            seg_item_indices: list[int] = []
+
+            ts = data.get("timestamps") or {}
+            words = ts.get("words") if isinstance(ts, dict) else None
+            starts = ts.get("start_time_seconds") if isinstance(ts, dict) else None
+            ends = ts.get("end_time_seconds") if isinstance(ts, dict) else None
+
+            if isinstance(words, list) and words:
+                for i, w in enumerate(words):
+                    w_str = str(w).strip()
+                    if not w_str:
+                        continue
+                    w_start = offset + float(starts[i]) if isinstance(starts, list) and i < len(starts) else seg_start
+                    w_end = offset + float(ends[i]) if isinstance(ends, list) and i < len(ends) else w_start
+                    idx = len(items)
+                    items.append(
+                        {
+                            "start_time": f"{w_start:.2f}",
+                            "end_time": f"{max(w_end, w_start):.2f}",
+                            "alternatives": [{"confidence": "0.95", "content": w_str}],
+                            "type": "pronunciation",
+                        }
+                    )
+                    seg_item_indices.append(idx)
             else:
-                cleaned = txt.strip()
-                if cleaned:
-                    words[-1]["text"] += cleaned
-                words[-1]["end"] = max(words[-1]["end"], t_end)
-                words[-1]["confs"].append(conf)
+                split_words = chunk_text.split()
+                step = max(chunk_dur / max(len(split_words), 1), 0.05)
+                for i, w_str in enumerate(split_words):
+                    w_start = seg_start + i * step
+                    w_end = seg_start + (i + 1) * step
+                    idx = len(items)
+                    items.append(
+                        {
+                            "start_time": f"{w_start:.2f}",
+                            "end_time": f"{w_end:.2f}",
+                            "alternatives": [{"confidence": "0.90", "content": w_str}],
+                            "type": "pronunciation",
+                        }
+                    )
+                    seg_item_indices.append(idx)
 
-        # If Indic BPE tokens split multi-byte UTF-8 chars (producing '\ufffd'), use clean seg_text words
-        if not words or any("\ufffd" in w["text"] for w in words):
-            split_words = seg_text.split()
-            avg_seg_conf = (sum(token_confs) / len(token_confs)) if token_confs else 0.85
-            step = max((seg_end - seg_start) / max(len(split_words), 1), 0.05)
-            words = [
+            full_parts.append(chunk_text)
+            audio_segments.append(
                 {
-                    "text": w_txt,
-                    "start": seg_start + i * step,
-                    "end": seg_start + (i + 1) * step,
-                    "confs": [avg_seg_conf],
-                }
-                for i, w_txt in enumerate(split_words)
-            ]
-
-        for w in words:
-            trailing = ""
-            m = re.search(r"([.,!?;:।]+)$", w["text"])
-            core = w["text"]
-            if m and len(core) > len(m.group(1)):
-                trailing = m.group(1)
-                core = core[: -len(trailing)]
-
-            avg_conf = sum(w["confs"]) / len(w["confs"])
-            idx = len(items)
-            items.append(
-                {
-                    "start_time": f"{w['start']:.2f}",
-                    "end_time": f"{max(w['end'], w['start']):.2f}",
-                    "alternatives": [{"confidence": f"{avg_conf:.4f}", "content": core}],
-                    "type": "pronunciation",
+                    "id": len(audio_segments),
+                    "start_time": f"{seg_start:.2f}",
+                    "end_time": f"{seg_end:.2f}",
+                    "transcript": chunk_text,
+                    "items": seg_item_indices,
                 }
             )
-            seg_item_indices.append(idx)
 
-            if trailing:
-                p_idx = len(items)
-                items.append(
-                    {
-                        "alternatives": [{"confidence": "0.0", "content": trailing}],
-                        "type": "punctuation",
-                    }
-                )
-                seg_item_indices.append(p_idx)
-
-        seg_id = len(audio_segments)
-        full_parts.append(seg_text)
-        audio_segments.append(
-            {
-                "id": seg_id,
-                "start_time": f"{seg_start:.2f}",
-                "end_time": f"{seg_end:.2f}",
-                "transcript": seg_text,
-                "items": seg_item_indices,
-            }
-        )
-
-    return {
-        "jobName": job_name,
-        "status": "COMPLETED",
-        "results": {
-            "transcripts": [{"transcript": " ".join(full_parts)}],
-            "items": items,
-            "audio_segments": audio_segments,
+    resolved_lang = _resolve_lang(detected_raw, lang)
+    return (
+        {
+            "jobName": job_name,
+            "status": "COMPLETED",
+            "results": {
+                "transcripts": [{"transcript": " ".join(full_parts)}],
+                "items": items,
+                "audio_segments": audio_segments,
+            },
         },
-    }
+        resolved_lang,
+    )

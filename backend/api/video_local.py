@@ -23,7 +23,8 @@ Focus on hand gestures, utensils, pouring/pinching/stirring actions, visible ing
 Do NOT guess exact weights or volumes (e.g. grams, ml, tsp) unless a measuring label or on-screen text clearly shows it.
 
 Return ONLY valid JSON:
-{"gesture": string|null, "observation": string|null, "onScreenText": string|null}
+{"isCookingVideo": boolean, "gesture": string|null, "observation": string|null, "onScreenText": string|null}
+- `isCookingVideo`: true if the frame shows cooking, food preparation, ingredients, kitchen utensils, stove/pan, or a recipe title/text; false otherwise.
 - `gesture`: short phrase describing the cook's hand gesture or utensil action (e.g. "two-finger pinch", "cutting with knife", "stirring with spatula"), or null if unclear/not visible.
 - `observation`: short visual cue about the ingredients or pan state (e.g. "sliced bitter gourd pieces in kadhai", "onions turned light golden"), or null if nothing notable.
 - `onScreenText`: any recipe title, ingredient name, or quantity written on screen, or null if none."""
@@ -107,12 +108,24 @@ def _clean_field(val: Any) -> Optional[str]:
     return text or None
 
 
+def _parse_bool_optional(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "yes", "1"}:
+            return True
+        if low in {"false", "no", "0"}:
+            return False
+    return None
+
+
 def _analyze_frame_with_ollama(
     frame_path: Path,
     context_label: str,
     model_id: str,
     host: str,
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
+) -> tuple[Optional[bool], Optional[str], Optional[str], Optional[str]]:
     import httpx
     import ollama
 
@@ -130,20 +143,21 @@ def _analyze_frame_with_ollama(
             }
         ],
         format="json",
-        options={"temperature": 0.0, "num_predict": 220},
+        options={"temperature": 0.0, "num_predict": 240},
         keep_alive="10m",
     )
     msg = response.get("message") if isinstance(response, dict) else getattr(response, "message", None)
     content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
     if not content:
-        return None, None, None
+        return None, None, None, None
 
     try:
         parsed: dict[str, Any] = json.loads(_extract_json_object(content))
     except Exception:
-        return None, None, None
+        return None, None, None, None
 
     return (
+        _parse_bool_optional(parsed.get("isCookingVideo")),
         _clean_field(parsed.get("gesture")),
         _clean_field(parsed.get("observation")),
         _clean_field(parsed.get("onScreenText")),
@@ -173,20 +187,20 @@ def analyze_video_segments(
     frames_root: Path,
     recipe_id: str,
     max_frames: int = MAX_VIDEO_FRAMES,
-) -> dict[int, VisualEvidence]:
+) -> tuple[dict[int, VisualEvidence], Optional[bool]]:
     """
     Samples keyframes across the video's transcript segments BEFORE LLM recipe extraction,
-    runs the local Ollama vision model for gestures, visible ingredients, and on-screen text,
-    writes `visual_note` directly onto each segment so recipe creation uses BOTH audio + video,
-    and returns `{segment_id: VisualEvidence}` for reuse after verification.
+    runs the local Ollama vision model for isCookingVideo, gestures, visible ingredients,
+    and on-screen text, writes `visual_note` directly onto each segment so recipe creation
+    uses BOTH audio + video, and returns (visual_by_seg, video_is_cooking).
     """
     if max_frames <= 0 or not has_video_stream(media_path):
-        return {}
+        return {}, None
 
     results = transcribe_data.get("results") or {}
     audio_segments = results.get("audio_segments") or []
     if not isinstance(audio_segments, list) or not audio_segments:
-        return {}
+        return {}, None
 
     recipe_frames_dir = frames_root / recipe_id
     recipe_frames_dir.mkdir(parents=True, exist_ok=True)
@@ -196,6 +210,7 @@ def analyze_video_segments(
     chosen = _pick_evenly(audio_segments, max_frames)
     visual_by_seg: dict[int, VisualEvidence] = {}
     extracted_cache: dict[int, tuple[str, Path]] = {}
+    cooking_votes: list[bool] = []
 
     for seg in chosen:
         if not isinstance(seg, dict):
@@ -219,13 +234,16 @@ def analyze_video_segments(
             extracted_cache[bucket_ms] = (frame_name, frame_path)
 
         context_label = str(seg.get("transcript") or "").strip()[:300]
+        is_cooking_frame: Optional[bool] = None
         gesture: Optional[str] = None
         observation: Optional[str] = None
         on_screen_text: Optional[str] = None
         try:
-            gesture, observation, on_screen_text = _analyze_frame_with_ollama(
+            is_cooking_frame, gesture, observation, on_screen_text = _analyze_frame_with_ollama(
                 frame_path, context_label, model_id=model_id, host=host
             )
+            if is_cooking_frame is not None:
+                cooking_votes.append(is_cooking_frame)
         except Exception as exc:
             logger.warning(
                 "Vision frame analysis failed for %s seg %s at %.2fs (%s)",
@@ -255,7 +273,12 @@ def analyze_video_segments(
             frameUrl=f"/api/frames/{recipe_id}/{frame_name}",
         )
 
-    return visual_by_seg
+    video_is_cooking: Optional[bool] = None
+    if cooking_votes:
+        yes_count = sum(1 for v in cooking_votes if v)
+        video_is_cooking = (yes_count * 2) >= len(cooking_votes)
+
+    return visual_by_seg, video_is_cooking
 
 
 def attach_visual_evidence(

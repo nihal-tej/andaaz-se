@@ -99,7 +99,6 @@ function stopMedia() {
 const SPEECH_LANG_MAP = {
   en: "en-IN",
   hi: "hi-IN",
-  te: "te-IN",
 };
 
 const _translationCache = new Map();
@@ -176,11 +175,12 @@ window.readAllQuestions = async function () {
   speakText(parts.join(". "), code);
 };
 
-async function transcribeBlob(blob, language) {
+async function transcribeBlob(blob, language, mode = "transcribe") {
   const ext = blob.type.includes("mp4") ? "mp4" : blob.type.includes("ogg") ? "ogg" : "webm";
   const fd = new FormData();
   fd.append("audio", blob, `voice.${ext}`);
   fd.append("language", language || "auto");
+  fd.append("mode", mode);
   const res = await fetch(`${API_BASE}/api/transcribe`, { method: "POST", body: fd });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -189,7 +189,7 @@ async function transcribeBlob(blob, language) {
   return data;
 }
 
-async function toggleVoiceRecording(btn, language, onTranscript) {
+async function toggleVoiceRecording(btn, language, onTranscript, mode = "transcribe") {
   // Second click stops the current recording
   if (activeRecorder && activeRecorder.state === "recording") {
     const wasSameBtn = activeRecordBtn === btn;
@@ -233,10 +233,10 @@ async function toggleVoiceRecording(btn, language, onTranscript) {
 
     if (!chunks.length) return;
     const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
-    showToast("Transcribing with Whisper...");
+    showToast("Processing voice...");
     btn.disabled = true;
     try {
-      const result = await transcribeBlob(blob, language);
+      const result = await transcribeBlob(blob, language, mode);
       const text = (result.text || "").trim();
       if (!text) {
         showToast("No speech detected. Try again.");
@@ -257,21 +257,8 @@ window.recordQuestionAnswer = function (btn) {
   const form = btn.closest("form");
   const input = form?.querySelector("input[name='answer']");
   if (!input) return;
-  // User can speak in any supported language (EN/HI/TE, including Hinglish/Tenglish);
-  // always translate the spoken answer into clean English before filling the input box.
-  toggleVoiceRecording(btn, "auto", async (text, result) => {
-    input.value = "Translating to English...";
-    input.disabled = true;
-    try {
-      const englishAnswer = await translateToLang(text, "en", true);
-      input.value = englishAnswer || text;
-      input.focus();
-      const label = result.languageLabel ? ` (from ${result.languageLabel})` : "";
-      showToast(`Filled answer in English${label}. Review and tap Save.`);
-    } finally {
-      input.disabled = false;
-    }
-  });
+  input.focus();
+  showToast("Ready for Wispr Flow — speak your answer; Sarvam AI will translate it to English on Save.");
 };
 
 function switchPage(page) {
@@ -473,7 +460,7 @@ async function fetchAndRender(recipeId) {
     setBanner("Downloading video/audio from YouTube...");
     pollTimer = setTimeout(() => fetchAndRender(recipeId), 1500);
   } else if (recipe.status === "TRANSCRIBING") {
-    setBanner("Transcribing audio locally with Whisper (EN / HI / TE)...");
+    setBanner("Transcribing audio with Sarvam AI (EN / HI)...");
     pollTimer = setTimeout(() => fetchAndRender(recipeId), 1500);
   } else if (recipe.status === "EXTRACTING") {
     const lowerTitle = (recipe.title || "").toLowerCase();
@@ -766,7 +753,7 @@ function renderRecipe(recipe) {
                       onclick="speakQuestion(this)">${SPEAKER_ICON}</button>
             </div>
             <form class="question-form" data-qid="${escapeHtml(q.id)}" onsubmit="submitAnswer(event, this.dataset.qid)">
-              <input type="text" name="answer" maxlength="200" placeholder="Type or speak cook's answer (EN / HI / TE, max 200 chars)" required />
+              <input type="text" name="answer" maxlength="200" placeholder="Type or speak cook's answer (EN / HI, max 200 chars)" required />
               <button type="button" class="btn btn-icon" title="Answer by voice" aria-label="Answer by voice" onclick="recordQuestionAnswer(this)">${MIC_ICON}</button>
               <button type="submit" class="btn btn-primary">Save</button>
             </form>
@@ -899,8 +886,21 @@ function renderRecipe(recipe) {
 window.submitAnswer = async function (event, questionId) {
   event.preventDefault();
   const input = event.target.querySelector("input[name='answer']");
-  const answer = input.value.trim();
-  if (!answer || !currentRecipeId) return;
+  const rawAnswer = input.value.trim();
+  if (!rawAnswer || !currentRecipeId) return;
+
+  // Translate any dictated Hindi/Telugu/Hinglish/Tenglish answer into clean English via Sarvam AI / Ollama
+  input.disabled = true;
+  let answer = rawAnswer;
+  try {
+    const translated = await translateToLang(rawAnswer, "en", true);
+    if (translated) {
+      answer = translated;
+      input.value = translated;
+    }
+  } finally {
+    input.disabled = false;
+  }
 
   const res = await fetch(`${API_BASE}/api/recipes/${currentRecipeId}/answers`, {
     method: "POST",
@@ -943,12 +943,6 @@ async function startJob(formData, initialMsg) {
   }
 }
 
-el("search-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  clearTimeout(searchDebounce);
-  loadCuratedRecipes();
-});
-
 el("search-input").addEventListener("input", () => {
   clearTimeout(searchDebounce);
   searchDebounce = setTimeout(loadCuratedRecipes, 180);
@@ -959,15 +953,22 @@ el("clear-search-btn").addEventListener("click", () => {
   loadCuratedRecipes();
 });
 
-el("voice-search-btn").addEventListener("click", (e) => {
-  const btn = e.currentTarget;
-  const langFilter = el("filter-language").value;
-  const lang = langFilter && langFilter !== "all" ? langFilter : "auto";
-  toggleVoiceRecording(btn, lang, (text) => {
-    el("search-input").value = text;
-    loadCuratedRecipes();
-    showToast(`Searching for “${text}”`);
-  });
+el("voice-search-btn").addEventListener("click", () => {
+  const input = el("search-input");
+  input.focus();
+  showToast("Ready for Wispr Flow — speak your search; Sarvam AI translates if needed.");
+});
+
+el("search-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  clearTimeout(searchDebounce);
+  const input = el("search-input");
+  const raw = input.value.trim();
+  if (raw && !/^[\x00-\x7F]*$/.test(raw)) {
+    const englishQuery = await translateToLang(raw, "en", true);
+    if (englishQuery) input.value = englishQuery;
+  }
+  loadCuratedRecipes();
 });
 
 el("qa-language-select").addEventListener("change", (e) => {
