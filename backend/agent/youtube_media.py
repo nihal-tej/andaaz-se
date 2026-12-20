@@ -48,7 +48,16 @@ def extract_youtube_id(url: str) -> Optional[str]:
     return None
 
 
-def _base_ydl_opts() -> dict[str, Any]:
+_FALLBACK_PLAYER_CLIENTS: tuple[Optional[str], ...] = (
+    None,
+    "android_vr",
+    "ios",
+    "tv_embedded",
+    "mweb",
+)
+
+
+def _base_ydl_opts(player_client: Optional[str] = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "noplaylist": True,
         "quiet": True,
@@ -57,10 +66,37 @@ def _base_ydl_opts() -> dict[str, Any]:
         "retries": 3,
         "fragment_retries": 3,
     }
+    if player_client:
+        opts["extractor_args"] = {"youtube": {"player_client": [player_client]}}
+    cookies_file = os.environ.get("YT_COOKIES_FILE", "").strip()
+    if cookies_file and Path(cookies_file).is_file():
+        opts["cookiefile"] = cookies_file
     cookies_browser = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
     if cookies_browser:
         opts["cookiesfrombrowser"] = (cookies_browser,)
     return opts
+
+
+def _extract_youtube_info(yt_dlp: Any, canonical_url: str) -> tuple[dict[str, Any], Optional[str]]:
+    """Fetches YouTube metadata, retrying with alternate player clients on bot/access blocks."""
+    last_raw_err = ""
+    for client in _FALLBACK_PLAYER_CLIENTS:
+        try:
+            with yt_dlp.YoutubeDL(_base_ydl_opts(client)) as ydl:
+                info = ydl.extract_info(canonical_url, download=False) or {}
+            return info, client
+        except Exception as exc:
+            last_raw_err = str(exc)
+            if _is_bot_or_access_block(last_raw_err):
+                continue
+            raise RuntimeError(
+                f"Could not fetch YouTube video info: {last_raw_err.splitlines()[-1][:180]}"
+            ) from exc
+
+    raise RuntimeError(
+        "YouTube blocked automated access for this video from this server. "
+        "Please upload the audio/video file directly or process this link in Local Mode."
+    )
 
 
 def _is_bot_or_access_block(err_msg: str) -> bool:
@@ -160,17 +196,7 @@ def download_youtube_media(
     has_ffmpeg = bool(shutil.which("ffmpeg"))
 
     # 1. Inspect metadata before downloading
-    try:
-        with yt_dlp.YoutubeDL(_base_ydl_opts()) as ydl:
-            info = ydl.extract_info(canonical_url, download=False) or {}
-    except Exception as exc:
-        raw_err = str(exc)
-        if _is_bot_or_access_block(raw_err):
-            raise RuntimeError(
-                "YouTube blocked automated access for this video from this server. "
-                "Please upload the audio/video file directly or process this link in Local Mode L."
-            ) from exc
-        raise RuntimeError(f"Could not fetch YouTube video info: {raw_err.splitlines()[-1][:180]}") from exc
+    info, working_client = _extract_youtube_info(yt_dlp, canonical_url)
 
     title = str(info.get("title") or "").strip()
     duration = info.get("duration")
@@ -188,7 +214,7 @@ def download_youtube_media(
         for leftover in output_dir.glob(f"{recipe_id}.*"):
             leftover.unlink(missing_ok=True)
 
-        dl_opts = _base_ydl_opts()
+        dl_opts = _base_ydl_opts(working_client)
         dl_opts["format"] = fmt
         dl_opts["outtmpl"] = out_template
         if merge_mp4:
@@ -212,7 +238,7 @@ def download_youtube_media(
                     leftover.unlink(missing_ok=True)
                 raise RuntimeError(
                     "YouTube blocked automated download for this video from this server. "
-                    "Please upload the clip file directly or run in Local Mode L."
+                    "Please upload the clip file directly or run in Local Mode."
                 ) from exc
             continue
 
@@ -237,7 +263,7 @@ def download_youtube_media(
         if _is_bot_or_access_block(last_err):
             raise RuntimeError(
                 "YouTube blocked automated download for this video from this server. "
-                "Please upload the clip file directly or run in Local Mode L."
+                "Please upload the clip file directly or run in Local Mode."
             )
         raise RuntimeError(f"YouTube download failed: {last_err[:180]}")
 
