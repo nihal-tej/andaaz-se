@@ -1014,7 +1014,54 @@ def test_youtube_media_opts_and_download_client_fallback(monkeypatch, tmp_path):
     assert media_path == tmp_path / "rec123.mp4"
     assert title == "Aloo Snacks"
     assert canonical == "https://youtu.be/uo0zA96Ozu8"
-    assert seen_clients == [None, "android_vr"]
+    assert seen_clients == [None, "android_sdkless"]
+
+
+def test_youtube_extract_info_retries_on_requested_format_not_available(monkeypatch, tmp_path):
+    import sys
+    import types
+    from agent import youtube_media as ym
+
+    seen = []
+
+    class FakeYDL:
+        def __init__(self, ydl_opts):
+            self.ydl_opts = ydl_opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            client = (
+                self.ydl_opts.get("extractor_args", {})
+                .get("youtube", {})
+                .get("player_client", [None])[0]
+            )
+            seen.append(client)
+            if client is None:
+                raise RuntimeError("ERROR: [youtube] uo0zA96Ozu8: Requested format is not available.")
+            return {
+                "title": "Aloo Snacks",
+                "duration": 36,
+                "formats": [{"ext": "m4a", "acodec": "mp4a.40.5", "vcodec": "none"}],
+            }
+
+        def download(self, urls):
+            (tmp_path / "rec456.m4a").write_bytes(b"fake-m4a")
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYDL))
+    media_path, title, canonical = ym.download_youtube_media(
+        "https://youtube.com/shorts/uo0zA96Ozu8",
+        tmp_path,
+        "rec456",
+    )
+    assert media_path == tmp_path / "rec456.m4a"
+    assert title == "Aloo Snacks"
+    assert canonical == "https://youtu.be/uo0zA96Ozu8"
+    assert seen == [None, "android_sdkless"]
 
 
 def test_handler_maybe_fetch_yt_cookies(monkeypatch, tmp_path):

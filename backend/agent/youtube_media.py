@@ -50,12 +50,43 @@ def extract_youtube_id(url: str) -> Optional[str]:
 
 _FALLBACK_PLAYER_CLIENTS: tuple[Optional[str], ...] = (
     None,
+    "android_sdkless",
+    "mediaconnect",
     "android_vr",
     "tv",
     "ios",
     "tv_embedded",
     "mweb",
 )
+
+
+def _is_retryable_client_error(err_msg: str) -> bool:
+    """Returns True when an error warrants trying another YouTube player_client."""
+    if _is_bot_or_access_block(err_msg):
+        return True
+    low = (err_msg or "").lower()
+    return any(
+        marker in low
+        for marker in (
+            "requested format is not available",
+            "no video formats found",
+            "drm protected",
+            "http error 400",
+        )
+    )
+
+
+def _has_media_formats(info: dict[str, Any]) -> bool:
+    """Checks that metadata contains at least one playable audio/video format (not just storyboards)."""
+    formats = info.get("formats")
+    if not isinstance(formats, list):
+        return True  # Allow lightweight mocked info dicts in unit tests
+    return any(
+        isinstance(f, dict)
+        and f.get("ext") != "mhtml"
+        and (f.get("acodec") != "none" or f.get("vcodec") != "none")
+        for f in formats
+    )
 
 
 def _base_ydl_opts(
@@ -94,24 +125,35 @@ def _extract_youtube_info(
     *,
     cookies_file: Optional[Path] = None,
 ) -> tuple[dict[str, Any], Optional[str]]:
-    """Fetches YouTube metadata, retrying with alternate player clients on bot/access blocks."""
+    """Fetches YouTube metadata, retrying with alternate player clients on bot or format blocks."""
     last_raw_err = ""
+    saw_bot_block = False
     for client in _FALLBACK_PLAYER_CLIENTS:
         try:
             with yt_dlp.YoutubeDL(_base_ydl_opts(client, cookies_file=cookies_file)) as ydl:
                 info = ydl.extract_info(canonical_url, download=False) or {}
+            if not _has_media_formats(info):
+                last_raw_err = "Requested format is not available."
+                continue
             return info, client
         except Exception as exc:
             last_raw_err = str(exc)
             if _is_bot_or_access_block(last_raw_err):
+                saw_bot_block = True
+                continue
+            if _is_retryable_client_error(last_raw_err):
                 continue
             raise RuntimeError(
                 f"Could not fetch YouTube video info: {last_raw_err.splitlines()[-1][:180]}"
             ) from exc
 
+    if saw_bot_block and _is_bot_or_access_block(last_raw_err):
+        raise RuntimeError(
+            "YouTube blocked automated access for this video from this server. "
+            "Please upload the audio/video file directly or process this link in Local Mode."
+        )
     raise RuntimeError(
-        "YouTube blocked automated access for this video from this server. "
-        "Please upload the audio/video file directly or process this link in Local Mode."
+        f"Could not fetch YouTube video info: {last_raw_err.splitlines()[-1][:180]}"
     )
 
 
@@ -257,7 +299,7 @@ def download_youtube_media(
                     ydl.download([canonical_url])
             except Exception as exc:
                 last_err = str(exc).splitlines()[-1] if str(exc) else type(exc).__name__
-                if _is_bot_or_access_block(str(exc)):
+                if _is_retryable_client_error(str(exc)):
                     client_blocked = True
                     break
                 continue
