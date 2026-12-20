@@ -217,19 +217,14 @@
 
       <div class="card recipe-header">
         <div class="recipe-header-main">
-          <div id="recipe-title-row" class="recipe-title-row">
+          <div class="recipe-title-row">
             <h2 id="recipe-title">Recipe</h2>
-            <button type="button" id="edit-title-btn" class="btn-icon-title hidden" onclick="startEditTitle()" title="Rename recipe" aria-label="Rename recipe">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 20h9"/>
-                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
-              </svg>
-            </button>
+            <button type="button" id="rename-recipe-btn" class="btn btn-ghost btn-sm hidden" onclick="openRenameForm()" title="Rename recipe">Rename</button>
           </div>
-          <form id="rename-form" class="rename-form hidden" onsubmit="saveRecipeTitle(event)">
-            <input id="rename-input" type="text" maxlength="120" required aria-label="New recipe name" />
+          <form id="rename-form" class="rename-form hidden" onsubmit="submitRename(event)">
+            <input type="text" id="rename-input" class="rename-input" maxlength="120" placeholder="Enter new recipe name" aria-label="New recipe name" required />
             <button type="submit" class="btn btn-primary btn-sm">Save</button>
-            <button type="button" class="btn btn-ghost btn-sm" onclick="cancelEditTitle()">Cancel</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="cancelRenameForm()">Cancel</button>
           </form>
           <div id="owner-meta" class="source-meta hidden"></div>
           <div id="source-meta" class="source-meta hidden"></div>
@@ -289,14 +284,14 @@
                   min="0.1"
                   max="1000"
                   step="any"
-                  placeholder="1-1000"
-                  aria-label="Custom scale multiplier up to 1000"
+                  placeholder="Up to 1000"
+                  aria-label="Custom scale multiplier"
                 />
                 <button type="submit" class="scale-btn">Apply</button>
               </form>
             </div>
           </div>
-          <p class="muted scale-note hidden" id="scale-note"></p>
+          <p class="muted scale-note hidden" id="scale-note">All ingredient quantities are scaled up to 1000&times;.</p>
           <ul id="ingredients-list" class="item-list"></ul>
         </section>
 
@@ -345,7 +340,6 @@
   </main>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -53,7 +53,6 @@ function youtubeTimeLink(startStr) {
 function stateLabel(state) {
   if (state === "FROM_FAMILY_ANSWER") return "From family answer";
   if (state === "UNCLEAR") return "Unclear";
-  if (state === "CURATED" || state === "GENERATED" || state === "FROM_BLOCKED_CONTEXT") return "Curated";
   return "Heard";
 }
 
@@ -656,20 +655,12 @@ async function fetchAndRender(recipeId) {
   }
 }
 
-function formatScaledQuantity(qty, factor) {
+function formatScaledQuantity(qty, factor, _state) {
   if (!qty) return null;
   if (factor === 1) return qty;
-  // Single-pass scaling so fractions like "1/2" aren't scaled a second time
-  return qty.replace(/(\d+)\s*\/\s*(\d+)|(\d+(?:\.\d+)?)/g, (match, num, den, plain) => {
-    let val;
-    if (den !== undefined) {
-      const d = parseFloat(den);
-      if (!d) return match;
-      val = (parseFloat(num) / d) * factor;
-    } else {
-      val = parseFloat(plain) * factor;
-    }
-    if (!Number.isFinite(val)) return match;
+  return qty.replace(/(\d+(?:\.\d+)?)/g, (numStr) => {
+    const val = parseFloat(numStr) * factor;
+    if (!Number.isFinite(val)) return numStr;
     return Number.isInteger(val) ? String(val) : String(Math.round(val * 100) / 100);
   });
 }
@@ -694,7 +685,7 @@ window.setScale = function (factor) {
   const note = el("scale-note");
   if (note) {
     note.classList.toggle("hidden", currentScale === 1);
-    note.textContent = `Scaled all quantities to ${currentScale}×.`;
+    note.textContent = `Scaled to ${currentScale}× — all ingredient quantities are scaled.`;
   }
   if (currentRecipeData) renderRecipe(currentRecipeData);
 };
@@ -706,45 +697,57 @@ window.applyCustomScale = function (event) {
   window.setScale(raw);
 };
 
-window.startEditTitle = function () {
+window.openRenameForm = function () {
   if (!currentRecipeData || !currentRecipeData.isOwner) return;
+  const form = el("rename-form");
+  const titleRow = document.querySelector(".recipe-title-row");
   const input = el("rename-input");
-  if (!input) return;
+  if (!form || !input) return;
   input.value = currentRecipeData.title || "";
-  el("recipe-title-row")?.classList.add("hidden");
-  el("rename-form")?.classList.remove("hidden");
+  if (titleRow) titleRow.classList.add("hidden");
+  form.classList.remove("hidden");
   input.focus();
   input.select();
 };
 
-window.cancelEditTitle = function () {
-  el("rename-form")?.classList.add("hidden");
-  el("recipe-title-row")?.classList.remove("hidden");
+window.cancelRenameForm = function () {
+  const form = el("rename-form");
+  const titleRow = document.querySelector(".recipe-title-row");
+  if (form) form.classList.add("hidden");
+  if (titleRow) titleRow.classList.remove("hidden");
 };
 
-window.saveRecipeTitle = async function (event) {
+window.submitRename = async function (event) {
   event.preventDefault();
-  if (!currentRecipeId || !currentRecipeData?.isOwner) return;
+  if (!currentRecipeId) return;
   const input = el("rename-input");
   const newTitle = (input?.value || "").trim();
   if (!newTitle) {
     showToast("Recipe name cannot be empty.");
     return;
   }
-  const res = await fetch(`${API_BASE}/api/recipes/${currentRecipeId}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title: newTitle }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    showToast(data.detail || "Could not rename recipe.");
-    return;
+  const submitBtn = event.target.querySelector("button[type='submit']");
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const res = await fetch(`${API_BASE}/api/recipes/${currentRecipeId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: newTitle }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Could not rename recipe.");
+      return;
+    }
+    const updated = await res.json();
+    window.cancelRenameForm();
+    renderRecipe(updated);
+    showToast("Recipe name updated.");
+    loadHistory();
+    loadCuratedRecipes();
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
-  window.cancelEditTitle();
-  renderRecipe(data);
-  loadHistory();
-  showToast("Recipe name updated.");
 };
 
 window.deleteCurrentRecipe = async function () {
@@ -862,11 +865,11 @@ function renderRecipe(recipe) {
   const isOwner = Boolean(recipe.isOwner);
   el("recipe-section").classList.remove("hidden");
   el("recipe-title").textContent = recipe.title;
-  el("rename-form")?.classList.add("hidden");
-  el("recipe-title-row")?.classList.remove("hidden");
-  el("edit-title-btn")?.classList.toggle("hidden", !isOwner || Boolean(recipe.notRecipe));
   el("cooking-mode-btn")?.classList.toggle("hidden", !(recipe.steps && recipe.steps.length));
   el("delete-recipe-btn")?.classList.toggle("hidden", !isOwner);
+  const canRename = isOwner && !recipe.notRecipe && !["UPLOADING", "TRANSCRIBING", "EXTRACTING"].includes(recipe.status);
+  el("rename-recipe-btn")?.classList.toggle("hidden", !canRename);
+  if (!canRename) window.cancelRenameForm();
 
   const ownerMeta = el("owner-meta");
   if (ownerMeta) {
@@ -1088,32 +1091,27 @@ function renderRecipe(recipe) {
     : `<li class="muted">No ingredients extracted yet.</li>`;
 
   const stepsList = el("steps-list");
-  const displaySteps = (recipe.steps || []).length
-    ? recipe.steps
-    : (recipe.curatedRecipe?.steps || []).map((cs) => ({
-        text: cs.text,
-        cue: cs.cue,
-        quote: "",
-        start: null,
-        state: cs.state || "HEARD",
-      }));
-  stepsList.innerHTML = displaySteps.length
-    ? displaySteps
-        .map(
-          (st, idx) => `
+  const primarySteps = recipe.steps || [];
+  const curatedSteps = (recipe.curatedRecipe && Array.isArray(recipe.curatedRecipe.steps))
+    ? recipe.curatedRecipe.steps
+    : [];
+  const blockedSteps = (recipe.blocked || []).filter(
+    (b) => String(b.itemType || "").toLowerCase() === "step" && (b.name || b.quote)
+  );
+
+  if (primarySteps.length) {
+    stepsList.innerHTML = primarySteps
+      .map(
+        (st, idx) => `
         <li class="item-card">
           <div class="item-top">
             <div><strong>Step ${idx + 1}.</strong> ${escapeHtml(st.text)}</div>
-            <span class="pill pill-${escapeHtml(st.state === "CURATED" || st.state === "GENERATED" || st.state === "FROM_BLOCKED_CONTEXT" ? "HEARD" : st.state)}">${stateLabel(st.state)}</span>
+            <span class="pill pill-${escapeHtml(st.state)}">${stateLabel(st.state)}</span>
           </div>
           ${st.cue ? `<div class="cue-tag">Cue: ${escapeHtml(st.cue)}</div>` : ""}
-          ${
-            st.quote || st.start !== null
-              ? `<div class="quote">
-            <span>${st.quote ? `&ldquo;<span class="i18n-quote" data-mode="whole" data-orig="${escapeHtml(st.quote)}">${escapeHtml(st.quote)}</span>&rdquo;` : ""}</span>
-            ${
-              st.start !== null
-                ? `<span class="play-group">
+          <div class="quote">
+            <span>&ldquo;<span class="i18n-quote" data-mode="whole" data-orig="${escapeHtml(st.quote)}">${escapeHtml(st.quote)}</span>&rdquo;</span>
+            <span class="play-group">
               <button type="button" class="btn-play"
                       data-start="${escapeHtml(st.start)}"
                       data-label="Step ${idx + 1}"
@@ -1121,17 +1119,38 @@ function renderRecipe(recipe) {
                 &#9654; Hear it (${formatTime(st.start)})
               </button>
               ${youtubeTimeLink(st.start)}
-            </span>`
-                : ""
-            }
-          </div>`
-              : ""
-          }
+            </span>
+          </div>
           ${renderInlineQuestion(openQuestionFor("step", idx))}
         </li>`
-        )
-        .join("")
-    : `<li class="muted">No steps extracted yet.</li>`;
+      )
+      .join("");
+  } else if (curatedSteps.length) {
+    stepsList.innerHTML = curatedSteps
+      .map(
+        (st, idx) => `
+        <li class="item-card">
+          <div class="item-top">
+            <div><strong>Step ${idx + 1}.</strong> ${escapeHtml(st.text)}</div>
+          </div>
+          ${st.cue ? `<div class="cue-tag">Cue: ${escapeHtml(st.cue)}</div>` : ""}
+        </li>`
+      )
+      .join("");
+  } else if (blockedSteps.length) {
+    stepsList.innerHTML = blockedSteps
+      .map(
+        (b, idx) => `
+        <li class="item-card">
+          <div class="item-top">
+            <div><strong>Step ${idx + 1}.</strong> ${escapeHtml(b.name || b.quote)}</div>
+          </div>
+        </li>`
+      )
+      .join("");
+  } else {
+    stepsList.innerHTML = `<li class="muted">No steps extracted yet.</li>`;
+  }
 
   renderCuratedFinalRecipe(recipe);
   applyQuestionTranslations();

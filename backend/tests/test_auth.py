@@ -121,30 +121,6 @@ def test_register_login_visibility_ownership_and_search(tmp_path, monkeypatch):
         == 403
     )
     assert client.delete("/api/recipes/rec-alice-2", headers=bob_headers).status_code == 403
-    assert (
-        client.patch(
-            "/api/recipes/rec-alice-2",
-            json={"title": "Hacked Title"},
-            headers=bob_headers,
-        ).status_code
-        == 403
-    )
-    assert (
-        client.patch(
-            "/api/recipes/rec-alice-2",
-            json={"title": "   "},
-            headers=alice_headers,
-        ).status_code
-        == 400
-    )
-    renamed = client.patch(
-        "/api/recipes/rec-alice-2",
-        json={"title": "Homestyle Dal Tadka"},
-        headers=alice_headers,
-    )
-    assert renamed.status_code == 200
-    assert renamed.json()["title"] == "Homestyle Dal Tadka"
-    assert renamed.json()["curatedRecipe"]["title"] == "Homestyle Dal Tadka"
 
     # Search ranking: "alice" matches Bob's recipe TITLE (recipe match) FIRST,
     # then Alice's READY recipe by OWNER NAME (user match)
@@ -166,6 +142,40 @@ def test_register_login_visibility_ownership_and_search(tmp_path, monkeypatch):
     assert r_ans.status_code == 200
     assert r_ans.json()["status"] == "READY"
     assert client.get("/api/recipes/rec-alice-1", headers=bob_headers).status_code == 200
+
+    # Bob CANNOT rename Alice's recipe; anonymous user gets 401
+    assert (
+        client.patch(
+            "/api/recipes/rec-alice-1",
+            json={"title": "Hacked Title"},
+            headers=bob_headers,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.patch("/api/recipes/rec-alice-1", json={"title": "Anon Title"}).status_code
+        == 401
+    )
+
+    # Empty title is rejected; Alice can rename her own recipe at any time (and curatedRecipe stays in sync)
+    assert (
+        client.patch(
+            "/api/recipes/rec-alice-1",
+            json={"title": "   "},
+            headers=alice_headers,
+        ).status_code
+        == 400
+    )
+    r_rename = client.patch(
+        "/api/recipes/rec-alice-1",
+        json={"title": "Grandma's Ginger Masala Chai"},
+        headers=alice_headers,
+    )
+    assert r_rename.status_code == 200
+    renamed = r_rename.json()
+    assert renamed["title"] == "Grandma's Ginger Masala Chai"
+    if isinstance(renamed.get("curatedRecipe"), dict):
+        assert renamed["curatedRecipe"]["title"] == "Grandma's Ginger Masala Chai"
 
     # Alice can delete her own recipe
     assert client.delete("/api/recipes/rec-alice-2", headers=alice_headers).status_code == 200

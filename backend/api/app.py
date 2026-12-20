@@ -123,6 +123,10 @@ class TranslateRequest(BaseModel):
     force: bool = False
 
 
+class RecipeRenameRequest(BaseModel):
+    title: str
+
+
 class AuthRegisterRequest(BaseModel):
     username: str
     password: str
@@ -132,10 +136,6 @@ class AuthRegisterRequest(BaseModel):
 class AuthLoginRequest(BaseModel):
     username: str
     password: str
-
-
-class RenameRecipeRequest(BaseModel):
-    title: str
 
 
 def _extract_session_token(request: Request) -> Optional[str]:
@@ -1124,23 +1124,23 @@ def get_recipe(recipe_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.patch("/api/recipes/{recipe_id}")
-def rename_recipe(recipe_id: str, payload: RenameRecipeRequest, request: Request) -> dict[str, Any]:
-    """Allow only the recipe owner to rename a recipe."""
+def rename_recipe(recipe_id: str, payload: RecipeRenameRequest, request: Request) -> dict[str, Any]:
+    """Allows the recipe owner to rename their recipe at any time."""
     current_user = _require_user(request)
     recipe = _load_recipe(recipe_id)
     if not _is_recipe_owner(recipe, current_user):
         raise HTTPException(
             status_code=403,
-            detail="Only the recipe owner can modify this recipe.",
+            detail="Only the recipe owner can rename this recipe.",
         )
-    new_title = payload.title.strip()
+    new_title = " ".join((payload.title or "").split()).strip()
     if not new_title:
         raise HTTPException(status_code=400, detail="Recipe name cannot be empty.")
     if len(new_title) > 120:
         raise HTTPException(status_code=400, detail="Recipe name must be 120 characters or fewer.")
     recipe.title = new_title
     if isinstance(recipe.curatedRecipe, dict):
-        recipe.curatedRecipe["title"] = new_title
+        recipe.curatedRecipe = {**recipe.curatedRecipe, "title": new_title}
     _save_recipe(recipe)
     _log_event(recipe_id, "renamed")
     return _serialize_recipe(recipe, current_user)
