@@ -1080,7 +1080,8 @@ function renderRecipe(recipe) {
       audioEl.load();
       audioEl.classList.add("hidden");
       videoEl.classList.remove("hidden");
-      if (videoEl.getAttribute("src") !== targetSrc) {
+      if (!videoEl.getAttribute("src") || videoEl.dataset.recipeId !== recipe.recipeId) {
+        videoEl.dataset.recipeId = recipe.recipeId;
         videoEl.src = targetSrc;
         el("audio-jump-label").textContent = "Tap Play on any ingredient or step to jump in the video";
       }
@@ -1092,7 +1093,8 @@ function renderRecipe(recipe) {
       videoEl.load();
       videoEl.classList.add("hidden");
       audioEl.classList.remove("hidden");
-      if (audioEl.getAttribute("src") !== targetSrc) {
+      if (!audioEl.getAttribute("src") || audioEl.dataset.recipeId !== recipe.recipeId) {
+        audioEl.dataset.recipeId = recipe.recipeId;
         audioEl.src = targetSrc;
         el("audio-jump-label").textContent = "Tap Play on any ingredient or step to jump";
       }
