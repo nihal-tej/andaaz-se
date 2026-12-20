@@ -813,3 +813,65 @@ def test_question_filter_removes_irrelevant_and_duplicate_questions():
     ]
     assert [q.id for q in cleaned.questions] == ["q1", "q2", "q3"]
     assert len(removed) == 5
+
+
+def test_generate_curated_recipe_uses_blocked_context_and_generates_steps():
+    from agent.curate import generate_curated_recipe
+    from agent.schema import BlockedItem, FollowUpQuestion, Ingredient
+
+    recipe = Recipe(
+        recipeId="cur-1",
+        status="READY",
+        title="Fried Potato Patties",
+        audioKey="uploads/cur-1.mp4",
+        ingredients=[
+            Ingredient(name="potato", quantity="2", heardAs="aloo", segmentId=0, start="0.0", state="FROM_FAMILY_ANSWER"),
+        ],
+        steps=[],
+        questions=[
+            FollowUpQuestion(id="q1", text="How many potatoes?", answer="2", targetType="ingredient", targetIndex=0),
+        ],
+        blocked=[
+            BlockedItem(
+                itemType="step",
+                name="Fry the potato patties in oil until golden brown on both sides.",
+                reason="quote mismatch",
+                segmentId=1,
+            ),
+        ],
+    )
+
+    curated_det = generate_curated_recipe(recipe, use_llm=False)
+    assert curated_det is not None
+    assert curated_det["usedBlockedContext"] is True
+    assert len(curated_det["steps"]) == 1
+    assert "golden brown" in curated_det["steps"][0]["text"].lower()
+
+    curated_llm = generate_curated_recipe(
+        recipe,
+        llm_fn=lambda _r: {
+            "title": "Crispy Potato Patties",
+            "steps": [
+                {"text": "1. Mash 2 boiled potatoes.", "cue": None},
+                {"text": "2. Fry patties until golden brown on both sides.", "cue": "golden brown"},
+            ],
+        },
+    )
+    assert curated_llm is not None
+    assert curated_llm["title"] == "Crispy Potato Patties"
+    assert [s["text"] for s in curated_llm["steps"]] == [
+        "Mash 2 boiled potatoes.",
+        "Fry patties until golden brown on both sides.",
+    ]
+    assert curated_llm["steps"][1]["cue"] == "golden brown"
+
+
+def test_telugu_sarvam_lang_and_source_detection():
+    from agent.stt_api import _detect_sarvam_source_lang, _resolve_sarvam_lang, _SARVAM_LANG_CODES
+
+    assert _SARVAM_LANG_CODES["te"] == "te-IN"
+    assert _resolve_sarvam_lang("te-IN", "auto") == "te"
+    assert _resolve_sarvam_lang("en-IN", "te") == "te"
+    assert _detect_sarvam_source_lang("రెండు కప్పుల పాలు") == "te-IN"
+    assert _detect_sarvam_source_lang("दो कप दूध") == "hi-IN"
+    assert _detect_sarvam_source_lang("boil milk") == "auto"

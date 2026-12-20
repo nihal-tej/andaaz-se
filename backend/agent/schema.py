@@ -367,6 +367,8 @@ class Recipe(BaseModel):
     languageLabel: Optional[str] = None
     youtubeUrl: Optional[str] = None
     sourceTitle: Optional[str] = None
+    ownerUsername: Optional[str] = None
+    ownerName: Optional[str] = None
     errorMessage: Optional[str] = None
 
     @field_validator("recipeId", "audioKey", mode="before")

@@ -11,8 +11,8 @@ Parameters:
     Description: Exact Amazon Bedrock model or inference profile ID available in ap-south-1.
   Languages:
     Type: String
-    Default: "en-IN,hi-IN"
-    Description: Supported language codes (e.g. en-IN,hi-IN).
+    Default: "en-IN,hi-IN,te-IN"
+    Description: Supported language codes (e.g. en-IN,hi-IN,te-IN).
   AllowedOrigin:
     Type: String
     Default: "http://localhost:8000"
@@ -100,7 +100,7 @@ Resources:
             MaxAge: 3600
       LifecycleConfiguration:
         Rules:
-          - Id: ExpireUploadedAudioAfter7Days
+          - Id: ExpireUploadedMediaAfter7Days
             Prefix: uploads/
             Status: Enabled
             ExpirationInDays: 7
@@ -108,6 +108,11 @@ Resources:
             Prefix: transcripts/
             Status: Enabled
             ExpirationInDays: 7
+          - Id: AbortIncompleteUploadsAfter1Day
+            Prefix: ""
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
 
   RecipesTable:
     Type: AWS::DynamoDB::Table
@@ -119,6 +124,31 @@ Resources:
       KeySchema:
         - AttributeName: recipeId
           KeyType: HASH
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: username
+          AttributeType: S
+      KeySchema:
+        - AttributeName: username
+          KeyType: HASH
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: token
+          AttributeType: S
+      KeySchema:
+        - AttributeName: token
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
 
   AndaazHttpApi:
     Type: AWS::Serverless::HttpApi
@@ -133,6 +163,7 @@ Resources:
         AllowMethods:
           - GET
           - POST
+          - PATCH
           - DELETE
           - OPTIONS
         AllowHeaders:
@@ -200,13 +231,15 @@ Resources:
       CodeUri: .
       Handler: api.app.lambda_handler
       MemorySize: 256
-      Timeout: 15
+      Timeout: 30
       Environment:
         Variables:
           APP_MODE: aws
           STT_PROVIDER: !Ref SttProvider
           BUCKET_NAME: !Ref AudioBucket
           TABLE_NAME: !Ref RecipesTable
+          USERS_TABLE_NAME: !Ref UsersTable
+          SESSIONS_TABLE_NAME: !Ref SessionsTable
           AGENT_FUNCTION_NAME: !Ref AgentFunction
           LANGUAGES: !Ref Languages
           MODEL_ID: !Ref ModelId
@@ -230,7 +263,22 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
                 - dynamodb:DeleteItem
+                - dynamodb:Scan
               Resource: !GetAtt RecipesTable.Arn
+            - Sid: DynamoDBUsersAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:Scan
+              Resource: !GetAtt UsersTable.Arn
+            - Sid: DynamoDBSessionsAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt SessionsTable.Arn
             - Sid: S3AudioUploadsAccess
               Effect: Allow
               Action:
@@ -256,6 +304,42 @@ Resources:
                 - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
                 - "arn:aws:bedrock:*::foundation-model/*"
       Events:
+        AuthRegister:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /auth/register
+            Method: POST
+        AuthLogin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /auth/login
+            Method: POST
+        AuthLogout:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /auth/logout
+            Method: POST
+        AuthMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /auth/me
+            Method: GET
+        ListUsers:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /users
+            Method: GET
+        ListRecipes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes
+            Method: GET
         CreateRecipe:
           Type: HttpApi
           Properties:
@@ -274,6 +358,12 @@ Resources:
             ApiId: !Ref AndaazHttpApi
             Path: /recipes/{id}
             Method: GET
+        RenameRecipe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes/{id}
+            Method: PATCH
         DeleteRecipe:
           Type: HttpApi
           Properties:
@@ -315,6 +405,12 @@ Outputs:
   TableName:
     Description: DynamoDB table storing recipe records
     Value: !Ref RecipesTable
+  UsersTableName:
+    Description: DynamoDB table storing user accounts
+    Value: !Ref UsersTable
+  SessionsTableName:
+    Description: DynamoDB table storing expiring auth sessions (7-day TTL)
+    Value: !Ref SessionsTable
   ApiFunctionName:
     Description: API Lambda function name
     Value: !Ref ApiFunction

@@ -15,7 +15,7 @@
     </div>
 
     <div class="topbar-right">
-      <nav class="page-nav" aria-label="Primary navigation">
+      <nav id="page-nav" class="page-nav hidden" aria-label="Primary navigation">
         <button type="button" id="nav-discover" class="nav-tab active" onclick="switchPage('discover')">
           Recipes
         </button>
@@ -23,22 +23,71 @@
           + Add Recipe
         </button>
       </nav>
+      <div id="user-menu" class="user-menu hidden">
+        <span id="user-badge" class="pill pill-muted"></span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="logoutUser()">Log out</button>
+      </div>
       <span id="model-badge" class="pill pill-muted">Connecting...</span>
     </div>
   </header>
 
   <main class="container">
+    <!-- ==================== AUTH PAGE: LOGIN / SIGN UP ==================== -->
+    <section id="auth-page" class="auth-shell">
+      <div class="card auth-card">
+        <div class="auth-head">
+          <h2>Welcome to Andaaz Se</h2>
+          <p class="muted">Sign in to add, verify, and manage your recipes. Other cooks only see your recipes once they are marked <strong>Ready</strong>.</p>
+        </div>
+
+        <div class="auth-tabs" role="tablist">
+          <button type="button" id="auth-tab-login" class="auth-tab active" onclick="switchAuthTab('login')">Log in</button>
+          <button type="button" id="auth-tab-register" class="auth-tab" onclick="switchAuthTab('register')">Create account</button>
+        </div>
+
+        <form id="login-form" class="auth-form">
+          <label class="auth-field">
+            <span>Username</span>
+            <input type="text" id="login-username" placeholder="e.g. harsha" autocomplete="username" required />
+          </label>
+          <label class="auth-field">
+            <span>Password</span>
+            <input type="password" id="login-password" placeholder="Enter your password" autocomplete="current-password" required />
+          </label>
+          <button type="submit" id="login-submit-btn" class="btn btn-primary auth-submit">Log in</button>
+        </form>
+
+        <form id="register-form" class="auth-form hidden">
+          <label class="auth-field">
+            <span>Display Name</span>
+            <input type="text" id="register-display-name" placeholder="e.g. Harsha's Kitchen" maxlength="60" required />
+          </label>
+          <label class="auth-field">
+            <span>Username</span>
+            <input type="text" id="register-username" placeholder="3-32 chars (letters, numbers, _ . -)" autocomplete="username" required />
+          </label>
+          <label class="auth-field">
+            <span>Password</span>
+            <input type="password" id="register-password" placeholder="At least 4 characters" minlength="4" autocomplete="new-password" required />
+          </label>
+          <button type="submit" id="register-submit-btn" class="btn btn-primary auth-submit">Create account</button>
+        </form>
+
+        <div id="auth-error" class="auth-error hidden"></div>
+      </div>
+    </section>
+
     <!-- ==================== PAGE 1: CURATED SEARCH ==================== -->
-    <section id="discover-page">
+    <section id="discover-page" class="hidden">
       <div class="card hero-card">
         <h2>Find a Curated Recipe</h2>
-        <p class="muted hero-sub">Search across every verified dish, ingredient, and spoken step in your collection.</p>
+        <p class="muted hero-sub">Search by recipe name, ingredients, or steps — and filter by cook. Only <strong>Ready</strong> recipes are shared with other users.</p>
 
         <form id="search-form" class="search-bar">
           <input
             type="search"
             id="search-input"
-            placeholder="Search recipes, ingredients, or steps (e.g. bitter gourd, ghee, dosa)..."
+            placeholder="Search recipes, ingredients, or cook name (e.g. bitter gourd, ghee, harsha)..."
             autocomplete="off"
           />
           <button type="button" id="voice-search-btn" class="btn btn-icon" title="Search by voice" aria-label="Search by voice">
@@ -59,11 +108,18 @@
             <button type="button" class="filter-chip" data-status="NEEDS_ANSWERS">Needs answers</button>
           </div>
 
-          <select id="filter-language" class="filter-select" aria-label="Filter by language">
-            <option value="all" selected>All languages</option>
-            <option value="en">English</option>
-            <option value="hi">Hindi (हिन्दी)</option>
-          </select>
+          <div class="filter-selects">
+            <select id="filter-user" class="filter-select" aria-label="Filter by cook">
+              <option value="all" selected>All cooks</option>
+              <option value="__mine__">My recipes</option>
+            </select>
+            <select id="filter-language" class="filter-select" aria-label="Filter by language">
+              <option value="all" selected>All languages</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+              <option value="te">Telugu (తెలుగు)</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -88,9 +144,10 @@
         <div class="lang-row">
           <label for="language-select"><strong>Spoken Language:</strong></label>
           <select id="language-select">
-            <option value="auto" selected>Auto-detect (English / Hindi)</option>
+            <option value="auto" selected>Auto-detect (English / Hindi / Telugu)</option>
             <option value="en">English</option>
             <option value="hi">Hindi (हिन्दी)</option>
+            <option value="te">Telugu (తెలుగు)</option>
           </select>
         </div>
 
@@ -169,8 +226,17 @@
       </div>
 
       <div class="card recipe-header">
-        <div>
-          <h2 id="recipe-title">Recipe</h2>
+        <div class="recipe-header-main">
+          <div class="recipe-title-row">
+            <h2 id="recipe-title">Recipe</h2>
+            <button type="button" id="rename-recipe-btn" class="btn btn-ghost btn-sm hidden" onclick="openRenameForm()" title="Rename recipe">Rename</button>
+          </div>
+          <form id="rename-form" class="rename-form hidden" onsubmit="submitRename(event)">
+            <input type="text" id="rename-input" class="rename-input" maxlength="120" placeholder="Enter new recipe name" aria-label="New recipe name" required />
+            <button type="submit" class="btn btn-primary btn-sm">Save</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="cancelRenameForm()">Cancel</button>
+          </form>
+          <div id="owner-meta" class="source-meta hidden"></div>
           <div id="source-meta" class="source-meta hidden"></div>
           <div id="recipe-stats" class="stats-row"></div>
         </div>
@@ -188,13 +254,14 @@
         <div class="questions-header">
           <div>
             <h3>Questions for the Cook</h3>
-            <p class="muted">Listen to each question and answer by typing or speaking in English or Hindi.</p>
+            <p class="muted">Listen to each question and answer by typing or speaking in English, Hindi, or Telugu.</p>
           </div>
           <div class="voice-controls">
             <select id="qa-language-select" class="filter-select" aria-label="Voice language for questions">
-              <option value="auto">Auto (EN / HI)</option>
+              <option value="auto">Auto (EN / HI / TE)</option>
               <option value="en">English</option>
               <option value="hi">Hindi (हिन्दी)</option>
+              <option value="te">Telugu (తెలుగు)</option>
             </select>
             <button type="button" id="read-all-btn" class="btn btn-ghost btn-with-icon" onclick="readAllQuestions()">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -213,15 +280,28 @@
         <section class="card">
           <div class="section-head">
             <h3>Ingredients</h3>
-            <div class="scale-control" aria-label="Scale HEARD quantities">
+            <div class="scale-control" aria-label="Scale quantities">
               <span class="muted">Scale:</span>
               <button type="button" class="scale-btn" data-scale="0.5" onclick="setScale(0.5)">0.5&times;</button>
               <button type="button" class="scale-btn active" data-scale="1" onclick="setScale(1)">1&times;</button>
               <button type="button" class="scale-btn" data-scale="2" onclick="setScale(2)">2&times;</button>
               <button type="button" class="scale-btn" data-scale="3" onclick="setScale(3)">3&times;</button>
+              <form id="custom-scale-form" class="custom-scale-form" onsubmit="applyCustomScale(event)">
+                <input
+                  type="number"
+                  id="custom-scale-input"
+                  class="custom-scale-input"
+                  min="0.1"
+                  max="1000"
+                  step="any"
+                  placeholder="Up to 1000"
+                  aria-label="Custom scale multiplier"
+                />
+                <button type="submit" class="scale-btn">Apply</button>
+              </form>
             </div>
           </div>
-          <p class="muted scale-note hidden" id="scale-note">Only verified HEARD quantities are scaled; unclear amounts stay unchanged.</p>
+          <p class="muted scale-note hidden" id="scale-note">All ingredient quantities are scaled up to 1000&times;.</p>
           <ul id="ingredients-list" class="item-list"></ul>
         </section>
 

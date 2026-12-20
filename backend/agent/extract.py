@@ -29,7 +29,7 @@ MAX_TRANSCRIPT_CHARS = int(os.environ.get("MAX_TRANSCRIPT_CHARS", "24000"))
 _BEDROCK_CLIENTS: dict[str, Any] = {}
 
 SYSTEM_PROMPT = """You are Andaaz Se, a careful cooking transcript extractor.
-The speaker ONLY speaks Hindi or English (including mixed Hinglish). Interpret everything accordingly and do not treat words as any other language.
+The speaker speaks Telugu, Hindi, or English (including mixed Hinglish/Tenglish). Interpret everything accordingly and do not treat words as any other language.
 Convert timestamped speech segments into a structured draft recipe WITHOUT inventing a single quantity, time, or cooking step.
 
 Follow these rules strictly:

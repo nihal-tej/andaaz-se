@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import boto3
 
+from agent.curate import generate_curated_recipe
 from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION, extract_and_verify
 from agent.judge import run_support_judge
 from agent.question_filter import filter_relevant_questions
@@ -105,23 +106,20 @@ def _estimate_duration_sec(transcribe_data: dict[str, Any]) -> float:
     return max_end
 
 
-def _build_curated_recipe(recipe: Recipe) -> Optional[dict[str, Any]]:
-    all_answered = all(bool(q.answer) for q in recipe.questions)
-    if recipe.status != "READY" or not all_answered:
-        return None
-    if not recipe.ingredients and not recipe.steps:
-        return None
-    return {
-        "title": recipe.title,
-        "ingredients": [
-            {"name": i.name, "quantity": i.quantity, "state": i.state}
-            for i in recipe.ingredients
-        ],
-        "steps": [
-            {"step": idx + 1, "text": s.text, "cue": s.cue, "state": s.state}
-            for idx, s in enumerate(recipe.steps)
-        ],
-    }
+def _build_curated_recipe(
+    recipe: Recipe,
+    *,
+    model_id: str = DEFAULT_MODEL_ID,
+    region_name: str = DEFAULT_REGION,
+    use_llm: bool = False,
+) -> Optional[dict[str, Any]]:
+    return generate_curated_recipe(
+        recipe,
+        model_id=model_id,
+        use_llm=use_llm,
+        provider="bedrock",
+        region_name=region_name,
+    )
 
 
 def _transcribe_audio_cloud(
@@ -237,11 +235,27 @@ def _save_recipe_item(
     language: Optional[str] = None,
     not_recipe: bool = False,
     created_at: Any = None,
+    owner_username: Optional[str] = None,
+    owner_name: Optional[str] = None,
+    model_id: str = DEFAULT_MODEL_ID,
+    region_name: str = DEFAULT_REGION,
+    use_curate_llm: bool = False,
 ) -> None:
     if language:
         recipe.language = language
         recipe.languageLabel = SUPPORTED_LANGUAGES.get(language)
-    recipe.curatedRecipe = _build_curated_recipe(recipe)
+    if owner_username and not recipe.ownerUsername:
+        recipe.ownerUsername = str(owner_username)
+    if owner_name and not recipe.ownerName:
+        recipe.ownerName = str(owner_name)
+    elif recipe.ownerUsername and not recipe.ownerName:
+        recipe.ownerName = recipe.ownerUsername
+    recipe.curatedRecipe = _build_curated_recipe(
+        recipe,
+        model_id=model_id,
+        region_name=region_name,
+        use_llm=use_curate_llm,
+    )
 
     item = recipe.to_dynamodb_item()
     if language:
@@ -308,6 +322,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     audio_key = str(evt.get("audioKey") or existing_item.get("audioKey") or f"uploads/{recipe_id}")
     saved_lang = existing_item.get("language")
     created_at = existing_item.get("createdAt")
+    owner_username = existing_item.get("ownerUsername")
+    owner_name = existing_item.get("ownerName")
     if lang_choice == "auto" and saved_lang in SUPPORTED_LANGUAGES:
         lang_choice = saved_lang
 
@@ -327,7 +343,14 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             audioKey=audio_key,
             errorMessage=failure_reason,
         )
-        _save_recipe_item(table, failed, language=saved_lang, created_at=created_at)
+        _save_recipe_item(
+            table,
+            failed,
+            language=saved_lang,
+            created_at=created_at,
+            owner_username=owner_username,
+            owner_name=owner_name,
+        )
         _log_event(recipe_id, "transcribe_failed", elapsedSec=round(time.monotonic() - t0, 2))
         return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
 
@@ -364,7 +387,14 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                     f"Please upload an audio clip up to {int(MAX_DURATION_SEC // 60)} minutes."
                 ),
             )
-            _save_recipe_item(table, too_long, language=resolved_lang, created_at=created_at)
+            _save_recipe_item(
+                table,
+                too_long,
+                language=resolved_lang,
+                created_at=created_at,
+                owner_username=owner_username,
+                owner_name=owner_name,
+            )
             _log_event(recipe_id, "duration_exceeded", durationSec=round(duration_sec, 1))
             return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
 
@@ -387,6 +417,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 language=resolved_lang,
                 not_recipe=True,
                 created_at=created_at,
+                owner_username=owner_username,
+                owner_name=owner_name,
             )
             _log_event(recipe_id, "no_speech_detected", wordCount=len(full_text.split()))
             return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
@@ -422,6 +454,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 language=resolved_lang,
                 not_recipe=True,
                 created_at=created_at,
+                owner_username=owner_username,
+                owner_name=owner_name,
             )
             _log_event(recipe_id, "not_recipe", elapsedSec=round(time.monotonic() - t0, 2))
             return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
@@ -441,7 +475,14 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                     "Please try a clearer recording."
                 ),
             )
-            _save_recipe_item(table, empty_recipe, language=resolved_lang, created_at=created_at)
+            _save_recipe_item(
+                table,
+                empty_recipe,
+                language=resolved_lang,
+                created_at=created_at,
+                owner_username=owner_username,
+                owner_name=owner_name,
+            )
             _log_event(recipe_id, "empty_extraction", elapsedSec=round(time.monotonic() - t0, 2))
             return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
 
@@ -482,6 +523,11 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             language=resolved_lang,
             not_recipe=False,
             created_at=created_at,
+            owner_username=owner_username,
+            owner_name=owner_name,
+            model_id=model_id,
+            region_name=region_name,
+            use_curate_llm=(verified.status == "READY" and (time.monotonic() - t0) < 105.0),
         )
         _log_event(
             recipe_id,
@@ -515,5 +561,12 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             audioKey=audio_key,
             errorMessage=safe_msg,
         )
-        _save_recipe_item(table, failed, language=saved_lang, created_at=created_at)
+        _save_recipe_item(
+            table,
+            failed,
+            language=saved_lang,
+            created_at=created_at,
+            owner_username=owner_username,
+            owner_name=owner_name,
+        )
         return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}

@@ -38,7 +38,12 @@ _LANG_SHORT_MAP = {
 _SARVAM_LANG_CODES = {
     "en": "en-IN",
     "hi": "hi-IN",
+    "te": "te-IN",
 }
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_TELUGU_RE = re.compile(r"[\u0C00-\u0C7F]")
+_VIDEO_TAG_RE = re.compile(r"\[VIDEO:[^\]]*\]", flags=re.IGNORECASE)
 
 _WHISPER_COOKING_PROMPT = (
     "Indian cooking recipe: ghee, oil, salt, turmeric, cumin, mustard seeds, curry leaves, "
@@ -156,10 +161,10 @@ def _sarvam_headers(api_key: str) -> dict[str, str]:
 
 
 def _resolve_sarvam_lang(detected_raw: Optional[str], requested: str) -> str:
-    if requested in {"en", "hi"}:
+    if requested in {"en", "hi", "te"}:
         return requested
     short = short_lang_code(detected_raw)
-    if short in {"en", "hi"}:
+    if short in {"en", "hi", "te"}:
         return short
     if short == "ur":
         return "hi"
@@ -523,21 +528,38 @@ def transcribe_long_sarvam(
         raise RuntimeError("Could not reach Sarvam AI Batch API.") from exc
 
 
+def _detect_sarvam_source_lang(text: str) -> str:
+    has_dev = bool(_DEVANAGARI_RE.search(text))
+    has_tel = bool(_TELUGU_RE.search(text))
+    if has_dev and not has_tel:
+        return "hi-IN"
+    if has_tel and not has_dev:
+        return "te-IN"
+    return "auto"
+
+
 def translate_with_sarvam(text: str, target_lang: str) -> Optional[str]:
     api_key = os.environ.get("SARVAM_API_KEY", "").strip()
     target_code = _SARVAM_LANG_CODES.get(target_lang)
     if not api_key or not target_code:
         return None
+    cleaned = _VIDEO_TAG_RE.sub("", text or "").strip()
+    if not cleaned:
+        return None
+    source_code = _detect_sarvam_source_lang(cleaned)
+    if source_code == target_code:
+        return cleaned
+
     data = _http_json(
         f"{SARVAM_BASE_URL}/translate",
         method="POST",
         headers=_sarvam_headers(api_key),
         payload={
-            "input": text[:1000],
-            "source_language_code": "auto",
+            "input": cleaned[:1000],
+            "source_language_code": source_code,
             "target_language_code": target_code,
             "model": os.environ.get("SARVAM_TRANSLATE_MODEL", DEFAULT_SARVAM_TRANSLATE_MODEL),
-            "mode": "colloquial",
+            "mode": os.environ.get("SARVAM_TRANSLATE_MODE", "modern-colloquial"),
             "enable_preprocessing": True,
         },
         timeout_sec=25,

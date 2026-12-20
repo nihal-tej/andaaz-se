@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -16,6 +17,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from pydantic import ValidationError
 
+from agent.curate import generate_curated_recipe
 from agent.schema import AnswerSubmission, Recipe
 from agent.stt_api import (
     resolve_stt_provider,
@@ -24,6 +26,14 @@ from agent.stt_api import (
     translate_with_sarvam,
 )
 from agent.verify import apply_family_answer
+from api.auth_local import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SEC,
+    build_user_record,
+    normalize_username,
+    public_user,
+    verify_user_password,
+)
 
 _IS_AWS_MODE = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME")) or (
     os.environ.get("APP_MODE", "").strip().lower() == "aws"
@@ -36,17 +46,19 @@ logger.setLevel(logging.INFO)
 
 AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
 DEFAULT_MODEL_ID = os.environ.get("MODEL_ID", "global.amazon.nova-2-lite-v1:0")
-DEFAULT_LANGUAGES = os.environ.get("LANGUAGES", "en-IN,hi-IN")
+DEFAULT_LANGUAGES = os.environ.get("LANGUAGES", "en-IN,hi-IN,te-IN")
 JOB_PREFIX = os.environ.get("TRANSCRIBE_JOB_PREFIX", "andaaz-se-")
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "en": "English",
     "hi": "Hindi",
+    "te": "Telugu",
 }
 ALLOWED_LANGUAGE_CHOICES = {"auto", *SUPPORTED_LANGUAGES.keys()}
 LANG_TO_TRANSCRIBE: dict[str, str] = {
     "en": "en-IN",
     "hi": "hi-IN",
+    "te": "te-IN",
 }
 
 AWS_MEDIA_FORMATS: dict[str, str] = {
@@ -63,10 +75,12 @@ AWS_MEDIA_FORMATS: dict[str, str] = {
 _GROQ_ALLOWED_EXTS = {".m4a", ".mp3", ".wav", ".flac", ".ogg", ".webm", ".mp4"}
 _RECIPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _MAX_VOICE_CLIP_BYTES = 2 * 1024 * 1024
-_MAX_TRANSLATE_CHARS = 500
+_MAX_TRANSLATE_CHARS = 1000
 
 _S3_CLIENT = None
 _DDB_TABLE = None
+_USERS_TABLE = None
+_SESSIONS_TABLE = None
 _TRANSCRIBE_CLIENT = None
 _LAMBDA_CLIENT = None
 _BEDROCK_CLIENT = None
@@ -99,6 +113,30 @@ def _get_table():
             "dynamodb", region_name=os.environ.get("AWS_REGION", AWS_REGION)
         ).Table(name)
     return _DDB_TABLE
+
+
+def _get_users_table():
+    global _USERS_TABLE
+    name = os.environ.get("USERS_TABLE_NAME", "")
+    if not name:
+        raise RuntimeError("USERS_TABLE_NAME is not configured.")
+    if _USERS_TABLE is None or _USERS_TABLE.name != name:
+        _USERS_TABLE = boto3.resource(
+            "dynamodb", region_name=os.environ.get("AWS_REGION", AWS_REGION)
+        ).Table(name)
+    return _USERS_TABLE
+
+
+def _get_sessions_table():
+    global _SESSIONS_TABLE
+    name = os.environ.get("SESSIONS_TABLE_NAME", "")
+    if not name:
+        raise RuntimeError("SESSIONS_TABLE_NAME is not configured.")
+    if _SESSIONS_TABLE is None or _SESSIONS_TABLE.name != name:
+        _SESSIONS_TABLE = boto3.resource(
+            "dynamodb", region_name=os.environ.get("AWS_REGION", AWS_REGION)
+        ).Table(name)
+    return _SESSIONS_TABLE
 
 
 def _get_transcribe():
@@ -164,7 +202,7 @@ def _cors_headers(event: dict[str, Any]) -> dict[str, str]:
     )
     if req_origin and req_origin == allowed_origin:
         headers["Access-Control-Allow-Origin"] = allowed_origin
-        headers["Access-Control-Allow-Methods"] = "GET,POST,DELETE,OPTIONS"
+        headers["Access-Control-Allow-Methods"] = "GET,POST,PATCH,DELETE,OPTIONS"
         headers["Access-Control-Allow-Headers"] = "Content-Type,Authorization"
         headers["Vary"] = "Origin"
     return headers
@@ -173,13 +211,109 @@ def _cors_headers(event: dict[str, Any]) -> dict[str, str]:
 def _json_response(
     event: dict[str, Any],
     status_code: int,
-    payload: dict[str, Any],
+    payload: Any,
 ) -> dict[str, Any]:
     return {
         "statusCode": status_code,
         "headers": _cors_headers(event),
         "body": json.dumps(payload, ensure_ascii=False),
     }
+
+
+def _extract_session_token(event: dict[str, Any]) -> Optional[str]:
+    req_headers = event.get("headers") or {}
+    for k, v in req_headers.items():
+        if k.lower() == "authorization" and isinstance(v, str):
+            if v.lower().startswith("bearer "):
+                tok = v[7:].strip()
+                if tok:
+                    return tok
+    cookie_header = next(
+        (str(v) for k, v in req_headers.items() if k.lower() == "cookie" and v),
+        "",
+    )
+    if cookie_header:
+        prefix = f"{SESSION_COOKIE_NAME}="
+        for chunk in cookie_header.split(";"):
+            part = chunk.strip()
+            if part.startswith(prefix):
+                tok = part[len(prefix) :].strip()
+                if tok:
+                    return tok
+    return None
+
+
+def _get_current_user(event: dict[str, Any]) -> Optional[dict[str, str]]:
+    token = _extract_session_token(event)
+    if not token:
+        return None
+    try:
+        sess = _get_sessions_table().get_item(Key={"token": token}).get("Item")
+    except Exception:
+        return None
+    if not isinstance(sess, dict):
+        return None
+    try:
+        expires_at = float(sess.get("expiresAt", 0))
+    except (TypeError, ValueError):
+        expires_at = 0.0
+    if expires_at <= time.time():
+        try:
+            _get_sessions_table().delete_item(Key={"token": token})
+        except Exception:
+            pass
+        return None
+    username = str(sess.get("username") or "").strip()
+    if not username:
+        return None
+    return {
+        "username": username,
+        "displayName": str(sess.get("displayName") or username),
+    }
+
+
+def _require_user(
+    event: dict[str, Any],
+) -> tuple[Optional[dict[str, str]], Optional[dict[str, Any]]]:
+    user = _get_current_user(event)
+    if user is None:
+        return None, _error_response(event, 401, "Please log in to continue.")
+    return user, None
+
+
+def _create_aws_session(user_record: dict[str, Any]) -> str:
+    now = int(time.time())
+    token = secrets.token_urlsafe(32)
+    _get_sessions_table().put_item(
+        Item={
+            "token": token,
+            "username": user_record["username"],
+            "displayName": user_record.get("displayName") or user_record["username"],
+            "createdAt": now,
+            "expiresAt": now + SESSION_TTL_SEC,
+        }
+    )
+    return token
+
+
+def _item_owner_username(item: dict[str, Any]) -> Optional[str]:
+    val = str(item.get("ownerUsername") or "").strip()
+    return val or None
+
+
+def _is_recipe_owner(item: dict[str, Any], user: Optional[dict[str, str]]) -> bool:
+    if not user:
+        return False
+    owner_u = _item_owner_username(item)
+    return bool(owner_u and owner_u == user["username"])
+
+
+def _can_view_recipe(item: dict[str, Any], user: Optional[dict[str, str]]) -> bool:
+    if _is_recipe_owner(item, user):
+        return True
+    if bool(item.get("notRecipe", False)):
+        return False
+    return str(item.get("status") or "") == "READY"
 
 
 def _error_response(event: dict[str, Any], status_code: int, detail: str) -> dict[str, Any]:
@@ -198,40 +332,48 @@ def _parse_json_body(event: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
-def _build_curated_recipe(recipe: Recipe) -> Optional[dict[str, Any]]:
-    all_answered = all(bool(q.answer) for q in recipe.questions)
-    if recipe.status != "READY" or not all_answered:
-        return None
-    if not recipe.ingredients and not recipe.steps:
-        return None
-    return {
-        "title": recipe.title,
-        "ingredients": [
-            {"name": i.name, "quantity": i.quantity, "state": i.state}
-            for i in recipe.ingredients
-        ],
-        "steps": [
-            {"step": idx + 1, "text": s.text, "cue": s.cue, "state": s.state}
-            for idx, s in enumerate(recipe.steps)
-        ],
-    }
+def _build_curated_recipe(
+    recipe: Recipe,
+    *,
+    use_llm: bool = False,
+) -> Optional[dict[str, Any]]:
+    return generate_curated_recipe(
+        recipe,
+        model_id=os.environ.get("MODEL_ID", DEFAULT_MODEL_ID),
+        use_llm=use_llm,
+        provider="bedrock",
+        region_name=os.environ.get("AWS_REGION", AWS_REGION),
+    )
 
 
 def _serialize_aws_recipe(
     item: dict[str, Any],
     *,
+    current_user: Optional[dict[str, str]] = None,
     include_playback_url: bool = True,
 ) -> dict[str, Any]:
     recipe = Recipe.from_dynamodb_item(item)
     lang_code = recipe.language or item.get("language")
+    owner_u = recipe.ownerUsername or _item_owner_username(item)
+    owner_n = recipe.ownerName or item.get("ownerName") or owner_u
+    recipe.ownerUsername = owner_u
+    recipe.ownerName = str(owner_n) if owner_n else None
     if lang_code:
         recipe.language = lang_code
         recipe.languageLabel = SUPPORTED_LANGUAGES.get(lang_code) or recipe.languageLabel
-    recipe.curatedRecipe = _build_curated_recipe(recipe)
+
+    all_answered = all(bool(q.answer) for q in recipe.questions)
+    if recipe.status == "READY" and all_answered:
+        if not recipe.curatedRecipe or not recipe.curatedRecipe.get("steps"):
+            recipe.curatedRecipe = _build_curated_recipe(recipe, use_llm=False)
+    else:
+        recipe.curatedRecipe = None
+
     data = recipe.model_dump(mode="json")
 
     audio_url: Optional[str] = None
     has_audio = False
+    media_expired = False
     media_type: Optional[str] = None
     ext = Path(recipe.audioKey).suffix.lower() if recipe.audioKey else ""
 
@@ -250,13 +392,19 @@ def _serialize_aws_recipe(
                 media_type = "video" if ext == ".mp4" else "audio"
             except ClientError:
                 has_audio = False
+                if recipe.status in {"READY", "NEEDS_ANSWERS"}:
+                    media_expired = True
 
     data["hasAudio"] = has_audio
     data["audioUrl"] = audio_url
     data["mediaType"] = media_type
+    data["mediaExpired"] = media_expired
     data["youtubeUrl"] = None
     data["sourceTitle"] = None
     data["notRecipe"] = bool(item.get("notRecipe", False))
+    data["ownerUsername"] = owner_u
+    data["ownerName"] = str(owner_n) if owner_n else None
+    data["isOwner"] = _is_recipe_owner(item, current_user)
     return data
 
 
@@ -342,13 +490,209 @@ def _start_transcribe_job(
         )
 
 
+def _handle_auth_register(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    username = str(body.get("username") or "")
+    password = str(body.get("password") or "")
+    display_name = body.get("displayName")
+    try:
+        record = build_user_record(
+            username=username,
+            password=password,
+            display_name=str(display_name) if display_name is not None else None,
+        )
+    except ValueError as exc:
+        return _error_response(event, 400, str(exc))
+
+    try:
+        _get_users_table().put_item(
+            Item=record,
+            ConditionExpression="attribute_not_exists(username)",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return _error_response(
+                event, 400, f"Username '{record['username']}' is already taken."
+            )
+        raise
+
+    token = _create_aws_session(record)
+    return _json_response(event, 200, {"user": public_user(record), "token": token})
+
+
+def _handle_auth_login(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    clean_user = normalize_username(str(body.get("username") or ""))
+    password = str(body.get("password") or "")
+    record = _get_users_table().get_item(Key={"username": clean_user}).get("Item")
+    if not verify_user_password(record, password):
+        return _error_response(event, 401, "Invalid username or password.")
+
+    token = _create_aws_session(record)  # type: ignore[arg-type]
+    return _json_response(event, 200, {"user": public_user(record), "token": token})  # type: ignore[arg-type]
+
+
+def _handle_auth_logout(event: dict[str, Any]) -> dict[str, Any]:
+    token = _extract_session_token(event)
+    if token:
+        try:
+            _get_sessions_table().delete_item(Key={"token": token})
+        except Exception:
+            pass
+    return _json_response(event, 200, {"ok": True})
+
+
+def _handle_auth_me(event: dict[str, Any]) -> dict[str, Any]:
+    user, err = _require_user(event)
+    if err is not None:
+        return err
+    return _json_response(event, 200, {"user": user})
+
+
+def _handle_list_users(event: dict[str, Any]) -> dict[str, Any]:
+    users_table = _get_users_table()
+    items: list[dict[str, Any]] = []
+    scan_kwargs: dict[str, Any] = {"ProjectionExpression": "username, displayName"}
+    while len(items) < 250:
+        resp = users_table.scan(**scan_kwargs)
+        items.extend(resp.get("Items") or [])
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        scan_kwargs["ExclusiveStartKey"] = last_key
+    out = [
+        public_user(rec)
+        for rec in items
+        if isinstance(rec, dict) and rec.get("username")
+    ]
+    out.sort(key=lambda u: u["displayName"].lower())
+    return _json_response(event, 200, out)
+
+
+def _scan_recent_recipe_items(limit: int = 200) -> list[dict[str, Any]]:
+    table = _get_table()
+    items: list[dict[str, Any]] = []
+    scan_kwargs: dict[str, Any] = {}
+    while len(items) < limit:
+        resp = table.scan(**scan_kwargs)
+        items.extend(resp.get("Items") or [])
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        scan_kwargs["ExclusiveStartKey"] = last_key
+    items.sort(
+        key=lambda it: float(it.get("updatedAt") or it.get("createdAt") or 0),
+        reverse=True,
+    )
+    return items[:limit]
+
+
+def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
+    current_user = _get_current_user(event)
+    params = event.get("queryStringParameters") or {}
+    query = str(params.get("q") or "").strip().lower()
+    lang_filter = str(params.get("language") or "").strip().lower()
+    status_filter = str(params.get("status") or "").strip().upper()
+    owner_filter = str(params.get("owner") or "").strip().lower()
+    scope_clean = str(params.get("scope") or "all").strip().lower()
+    curated_only = str(params.get("curated_only") or "").strip().lower() in {"1", "true", "yes"}
+
+    recipe_matches: list[dict[str, Any]] = []
+    owner_matches: list[dict[str, Any]] = []
+
+    for item in _scan_recent_recipe_items():
+        try:
+            r = Recipe.from_dynamodb_item(item)
+        except Exception:
+            continue
+        not_recipe = bool(item.get("notRecipe", False))
+        owner_u = _item_owner_username(item) or r.ownerUsername
+        owner_n = str(r.ownerName or item.get("ownerName") or owner_u or "Community")
+        is_owner = bool(current_user and owner_u and owner_u == current_user["username"])
+
+        if not is_owner and (not_recipe or r.status != "READY"):
+            continue
+        if scope_clean == "mine" and not is_owner:
+            continue
+        if owner_filter and owner_filter != "all" and (owner_u or "").lower() != owner_filter:
+            continue
+        if curated_only and (not_recipe or r.status not in {"READY", "NEEDS_ANSWERS"}):
+            continue
+
+        lang_code = r.language or item.get("language")
+        if lang_filter and lang_filter != "all" and lang_code != lang_filter:
+            continue
+        if status_filter and status_filter != "ALL" and r.status != status_filter:
+            continue
+
+        matched_by = "recipe"
+        if query:
+            recipe_haystack = " ".join(
+                [
+                    r.title,
+                    *(i.name for i in r.ingredients),
+                    *(i.heardAs for i in r.ingredients),
+                    *(s.text for s in r.steps),
+                    *(s.quote for s in r.steps),
+                ]
+            ).lower()
+            user_haystack = f"{owner_n} {owner_u or ''}".lower()
+            if query in recipe_haystack:
+                matched_by = "recipe"
+            elif query in user_haystack:
+                matched_by = "user"
+            else:
+                continue
+
+        card = {
+            "recipeId": r.recipeId,
+            "title": r.title,
+            "status": r.status,
+            "questionCount": sum(1 for q_item in r.questions if not q_item.answer),
+            "ingredientCount": len(r.ingredients),
+            "stepCount": len(r.steps),
+            "previewIngredients": [i.name for i in r.ingredients[:4]],
+            "thumbnailUrl": None,
+            "language": lang_code,
+            "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
+            "notRecipe": not_recipe,
+            "ownerUsername": owner_u,
+            "ownerName": owner_n,
+            "isOwner": is_owner,
+            "matchedBy": matched_by if query else None,
+        }
+        if matched_by == "user":
+            owner_matches.append(card)
+        else:
+            recipe_matches.append(card)
+
+    return _json_response(event, 200, recipe_matches + owner_matches)
+
+
+def _load_owned_recipe_item(
+    event: dict[str, Any], recipe_id: str, user: dict[str, str]
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    if not _RECIPE_ID_RE.fullmatch(recipe_id):
+        return None, _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+    item = _get_table().get_item(Key={"recipeId": recipe_id}).get("Item")
+    if not item:
+        return None, _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+    if not _is_recipe_owner(item, user):
+        return None, _error_response(
+            event, 403, "Only the recipe owner can modify this recipe."
+        )
+    return item, None
+
+
 def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    current_user, auth_err = _require_user(event)
+    if auth_err is not None or current_user is None:
+        return auth_err  # type: ignore[return-value]
+
     lang_clean = str(body.get("language") or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
         return _error_response(
             event,
             400,
-            "Only English (en), Hindi (hi), or auto are supported.",
+            "Only English (en), Hindi (hi), Telugu (te), or auto are supported.",
         )
 
     try:
@@ -380,6 +724,8 @@ def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[s
         audioKey=audio_key,
         language=lang_clean if lang_clean in SUPPORTED_LANGUAGES else None,
         languageLabel=SUPPORTED_LANGUAGES.get(lang_clean) if lang_clean in SUPPORTED_LANGUAGES else None,
+        ownerUsername=current_user["username"],
+        ownerName=current_user["displayName"],
     )
     now = int(time.time())
     ddb_item = initial.to_dynamodb_item()
@@ -408,6 +754,9 @@ def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[s
             "uploadFields": presigned["fields"],
             "maxUploadBytes": max_bytes,
             "allowedExtensions": sorted(_allowed_aws_extensions()),
+            "ownerUsername": current_user["username"],
+            "ownerName": current_user["displayName"],
+            "isOwner": True,
         },
     )
 
@@ -415,17 +764,22 @@ def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[s
 def _handle_process_recipe(
     event: dict[str, Any], recipe_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
-    if not _RECIPE_ID_RE.fullmatch(recipe_id):
-        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+    current_user, auth_err = _require_user(event)
+    if auth_err is not None or current_user is None:
+        return auth_err  # type: ignore[return-value]
 
+    item, item_err = _load_owned_recipe_item(event, recipe_id, current_user)
+    if item_err is not None or item is None:
+        return item_err  # type: ignore[return-value]
     table = _get_table()
-    item = table.get_item(Key={"recipeId": recipe_id}).get("Item")
-    if not item:
-        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
 
     current_status = str(item.get("status") or "")
     if current_status in {"TRANSCRIBING", "EXTRACTING", "NEEDS_ANSWERS", "READY"}:
-        return _json_response(event, 200, _serialize_aws_recipe(item, include_playback_url=False))
+        return _json_response(
+            event,
+            200,
+            _serialize_aws_recipe(item, current_user=current_user, include_playback_url=False),
+        )
 
     audio_key = str(item.get("audioKey") or "")
     ext = Path(audio_key).suffix.lower()
@@ -461,6 +815,8 @@ def _handle_process_recipe(
             status="FAILED",
             title="Upload too large",
             audioKey=audio_key,
+            ownerUsername=current_user["username"],
+            ownerName=current_user["displayName"],
             errorMessage=limit_msg,
         )
         ddb_failed = failed.to_dynamodb_item()
@@ -473,7 +829,7 @@ def _handle_process_recipe(
         return _error_response(
             event,
             400,
-            "Only English (en), Hindi (hi), or auto are supported.",
+            "Only English (en), Hindi (hi), Telugu (te), or auto are supported.",
         )
 
     use_aws_transcribe = os.environ.get("TRANSCRIPTION_MODE", "").strip().lower() == "transcribe"
@@ -524,6 +880,8 @@ def _handle_process_recipe(
                 status="FAILED",
                 title="Processing failed",
                 audioKey=audio_key,
+                ownerUsername=current_user["username"],
+                ownerName=current_user["displayName"],
                 errorMessage="Could not start audio processing job.",
             )
             ddb_failed = failed.to_dynamodb_item()
@@ -538,7 +896,11 @@ def _handle_process_recipe(
         item["language"] = lang_choice
         item["languageLabel"] = SUPPORTED_LANGUAGES[lang_choice]
 
-    return _json_response(event, 202, _serialize_aws_recipe(item, include_playback_url=False))
+    return _json_response(
+        event,
+        202,
+        _serialize_aws_recipe(item, current_user=current_user, include_playback_url=False),
+    )
 
 
 def _handle_get_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
@@ -549,12 +911,63 @@ def _handle_get_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
     if not item:
         return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
 
-    return _json_response(event, 200, _serialize_aws_recipe(item, include_playback_url=True))
+    current_user = _get_current_user(event)
+    if not _can_view_recipe(item, current_user):
+        return _error_response(
+            event, 403, "This recipe is not ready yet and is only visible to its owner."
+        )
+
+    return _json_response(
+        event,
+        200,
+        _serialize_aws_recipe(item, current_user=current_user, include_playback_url=True),
+    )
+
+
+def _handle_rename_recipe(
+    event: dict[str, Any], recipe_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    current_user, auth_err = _require_user(event)
+    if auth_err is not None or current_user is None:
+        return auth_err  # type: ignore[return-value]
+
+    item, item_err = _load_owned_recipe_item(event, recipe_id, current_user)
+    if item_err is not None or item is None:
+        return item_err  # type: ignore[return-value]
+
+    new_title = " ".join(str(body.get("title") or "").split()).strip()
+    if not new_title:
+        return _error_response(event, 400, "Recipe name cannot be empty.")
+    if len(new_title) > 120:
+        return _error_response(event, 400, "Recipe name must be 120 characters or fewer.")
+
+    recipe = Recipe.from_dynamodb_item(item)
+    recipe.title = new_title
+    if isinstance(recipe.curatedRecipe, dict):
+        recipe.curatedRecipe = {**recipe.curatedRecipe, "title": new_title}
+
+    ddb_item = recipe.to_dynamodb_item()
+    for copy_key in ("language", "languageLabel", "notRecipe", "createdAt", "ownerUsername", "ownerName"):
+        if item.get(copy_key) is not None and ddb_item.get(copy_key) is None:
+            ddb_item[copy_key] = item[copy_key]
+    ddb_item["updatedAt"] = int(time.time())
+    _get_table().put_item(Item=ddb_item)
+
+    _log_event(recipe_id, "renamed")
+    return _json_response(
+        event,
+        200,
+        _serialize_aws_recipe(ddb_item, current_user=current_user, include_playback_url=True),
+    )
 
 
 def _handle_submit_answer(
     event: dict[str, Any], recipe_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
+    current_user, auth_err = _require_user(event)
+    if auth_err is not None or current_user is None:
+        return auth_err  # type: ignore[return-value]
+
     if not _RECIPE_ID_RE.fullmatch(recipe_id):
         return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
 
@@ -563,10 +976,10 @@ def _handle_submit_answer(
     except ValidationError as exc:
         return _error_response(event, 400, f"Invalid answer payload: {exc.errors()[0]['msg']}")
 
+    item, item_err = _load_owned_recipe_item(event, recipe_id, current_user)
+    if item_err is not None or item is None:
+        return item_err  # type: ignore[return-value]
     table = _get_table()
-    item = table.get_item(Key={"recipeId": recipe_id}).get("Item")
-    if not item:
-        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
 
     recipe = Recipe.from_dynamodb_item(item)
     try:
@@ -580,7 +993,12 @@ def _handle_submit_answer(
     if lang_code:
         updated.language = lang_code
         updated.languageLabel = SUPPORTED_LANGUAGES.get(lang_code)
-    updated.curatedRecipe = _build_curated_recipe(updated)
+    updated.ownerUsername = updated.ownerUsername or item.get("ownerUsername")
+    updated.ownerName = updated.ownerName or item.get("ownerName")
+    updated.curatedRecipe = _build_curated_recipe(
+        updated,
+        use_llm=(updated.status == "READY"),
+    )
 
     ddb_item = updated.to_dynamodb_item()
     if lang_code:
@@ -594,17 +1012,21 @@ def _handle_submit_answer(
     table.put_item(Item=ddb_item)
 
     _log_event(recipe_id, "answer_saved", status=updated.status)
-    return _json_response(event, 200, _serialize_aws_recipe(ddb_item, include_playback_url=True))
+    return _json_response(
+        event,
+        200,
+        _serialize_aws_recipe(ddb_item, current_user=current_user, include_playback_url=True),
+    )
 
 
 def _handle_delete_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
-    if not _RECIPE_ID_RE.fullmatch(recipe_id):
-        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+    current_user, auth_err = _require_user(event)
+    if auth_err is not None or current_user is None:
+        return auth_err  # type: ignore[return-value]
 
-    table = _get_table()
-    item = table.get_item(Key={"recipeId": recipe_id}).get("Item")
-    if not item:
-        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+    item, item_err = _load_owned_recipe_item(event, recipe_id, current_user)
+    if item_err is not None or item is None:
+        return item_err  # type: ignore[return-value]
 
     bucket = os.environ.get("BUCKET_NAME", "")
     if bucket:
@@ -619,7 +1041,7 @@ def _handle_delete_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, An
             except ClientError:
                 pass
 
-    table.delete_item(Key={"recipeId": recipe_id})
+    _get_table().delete_item(Key={"recipeId": recipe_id})
     _log_event(recipe_id, "deleted")
     return _json_response(event, 200, {"deleted": True, "recipeId": recipe_id})
 
@@ -630,7 +1052,7 @@ def _handle_transcribe_voice(event: dict[str, Any], body: dict[str, Any]) -> dic
         return _error_response(
             event,
             400,
-            "Only English (en), Hindi (hi), or auto are supported.",
+            "Only English (en), Hindi (hi), Telugu (te), or auto are supported.",
         )
 
     mode = str(body.get("mode") or "transcribe").strip().lower()
@@ -699,7 +1121,7 @@ def _handle_translate(event: dict[str, Any], body: dict[str, Any]) -> dict[str, 
         return _error_response(
             event,
             400,
-            "Provide text and a supported targetLang (en or hi).",
+            "Provide text and a supported targetLang (en, hi, or te).",
         )
     if len(text) > _MAX_TRANSLATE_CHARS:
         return _error_response(
@@ -727,15 +1149,16 @@ def _handle_translate(event: dict[str, Any], body: dict[str, Any]) -> dict[str, 
     lang_name = SUPPORTED_LANGUAGES[lang]
     if lang == "en":
         system_prompt = (
-            "The user ONLY speaks Hindi or English (including mixed Hinglish). "
-            "Translate the following spoken cooking answer into concise, clear English (e.g. '2 tbsp', '10 minutes', 'a pinch'). "
-            "Return ONLY the English text, nothing else."
+            "The user speaks English, Hindi, or Telugu (including mixed Hinglish/Tenglish). "
+            "Translate the following cooking phrase or answer into concise, accurate English. "
+            "Preserve any amounts/units exactly. Return ONLY the English text, nothing else."
         )
     else:
+        script_hint = "Devanagari script" if lang == "hi" else "Telugu script"
         system_prompt = (
-            "The user ONLY speaks Hindi or English. "
-            "Translate the following cooking question into natural, friendly Hindi (Devanagari script). "
-            "Keep any quoted original phrase inside quotes as-is. Return ONLY the translated question, nothing else."
+            f"Translate the following cooking phrase, quote, or question accurately into natural {lang_name} ({script_hint}). "
+            "Preserve any cooking terms, quantities, and quoted text faithfully. "
+            f"Return ONLY the translated text in {script_hint}, nothing else."
         )
 
     model_id = os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
@@ -805,6 +1228,21 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     if method == "GET" and path == "/health":
         return _handle_health(event)
 
+    if method == "GET" and path == "/auth/me":
+        return _handle_auth_me(event)
+    if method == "GET" and path == "/users":
+        return _handle_list_users(event)
+    if method == "POST" and path == "/auth/logout":
+        return _handle_auth_logout(event)
+    if method == "POST" and path in {"/auth/register", "/auth/login"}:
+        try:
+            body = _parse_json_body(event)
+        except Exception:
+            return _error_response(event, 400, "Invalid JSON request body.")
+        if path == "/auth/register":
+            return _handle_auth_register(event, body)
+        return _handle_auth_login(event, body)
+
     if method == "POST" and path == "/transcribe":
         try:
             body = _parse_json_body(event)
@@ -818,6 +1256,9 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         except Exception:
             return _error_response(event, 400, "Invalid JSON request body.")
         return _handle_translate(event, body)
+
+    if method == "GET" and path == "/recipes":
+        return _handle_list_recipes(event)
 
     if method == "POST" and path == "/recipes":
         try:
@@ -845,6 +1286,12 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     m_get = re.fullmatch(r"/recipes/([^/]+)", path)
     if method == "GET" and m_get:
         return _handle_get_recipe(event, m_get.group(1))
+    if method == "PATCH" and m_get:
+        try:
+            body = _parse_json_body(event)
+        except Exception:
+            return _error_response(event, 400, "Invalid JSON request body.")
+        return _handle_rename_recipe(event, m_get.group(1), body)
     if method == "DELETE" and m_get:
         return _handle_delete_recipe(event, m_get.group(1))
 
@@ -852,4 +1299,9 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
 
 if not _IS_AWS_MODE:
-    from api.local_app import app  # noqa: F401
+    try:
+        from api.local_app import app  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"fastapi", "dotenv"}:
+            raise
+        app = None  # type: ignore[assignment]

@@ -21,6 +21,7 @@ SARVAM_CHUNK_SEC = 25  # Sarvam REST STT handles short clips (<30s) per request
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "en": "English",
     "hi": "Hindi",
+    "te": "Telugu",
 }
 
 ALLOWED_LANGUAGE_CHOICES = {"auto", *SUPPORTED_LANGUAGES.keys()}
@@ -28,6 +29,7 @@ ALLOWED_LANGUAGE_CHOICES = {"auto", *SUPPORTED_LANGUAGES.keys()}
 _SARVAM_LANG_CODES = {
     "en": "en-IN",
     "hi": "hi-IN",
+    "te": "te-IN",
 }
 
 
@@ -177,7 +179,7 @@ def transcribe_voice_clip_sarvam(
     """Transcribes (or translates) a short voice clip (<30s) via Sarvam AI."""
     lang = (language or "auto").strip().lower()
     if lang not in ALLOWED_LANGUAGE_CHOICES:
-        raise ValueError("Unsupported language. Only English (en) and Hindi (hi) are supported.")
+        raise ValueError("Unsupported language. Only English (en), Hindi (hi), and Telugu (te) are supported.")
 
     api_key = _get_sarvam_api_key()
     with tempfile.TemporaryDirectory() as tmp:
@@ -207,7 +209,7 @@ def transcribe_audio_to_aws_json(
     """
     lang = (language or "auto").strip().lower()
     if lang not in ALLOWED_LANGUAGE_CHOICES:
-        raise ValueError("Unsupported language. Only English (en) and Hindi (hi) are supported.")
+        raise ValueError("Unsupported language. Only English (en), Hindi (hi), and Telugu (te) are supported.")
 
     duration = get_audio_duration(media_path)
     if duration is not None and duration > MAX_DURATION_SEC:

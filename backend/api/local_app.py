@@ -4,6 +4,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -20,6 +21,7 @@ from pydantic import BaseModel
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
+from agent.curate import generate_curated_recipe
 from agent.extract import (
     DEFAULT_MODEL_ID,
     DEFAULT_OLLAMA_MODEL,
@@ -28,7 +30,17 @@ from agent.extract import (
 from agent.judge import run_support_judge
 from agent.question_filter import filter_relevant_questions
 from agent.schema import AnswerSubmission, Recipe
+from agent.stt_api import translate_with_sarvam as _cloud_translate_with_sarvam
 from agent.verify import apply_family_answer
+from api.auth_local import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SEC,
+    authenticate_user,
+    get_session_user,
+    list_public_users,
+    logout_session,
+    register_user,
+)
 from api.transcribe_local import (
     ALLOWED_LANGUAGE_CHOICES,
     MAX_DURATION_SEC,
@@ -112,6 +124,80 @@ class TranslateRequest(BaseModel):
     force: bool = False
 
 
+class RecipeRenameRequest(BaseModel):
+    title: str
+
+
+class AuthRegisterRequest(BaseModel):
+    username: str
+    password: str
+    displayName: Optional[str] = None
+
+
+class AuthLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def _extract_session_token(request: Request) -> Optional[str]:
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        tok = auth_header[7:].strip()
+        if tok:
+            return tok
+    return request.cookies.get(SESSION_COOKIE_NAME)
+
+
+def _get_current_user(request: Request) -> Optional[dict[str, str]]:
+    return get_session_user(_extract_session_token(request))
+
+
+def _require_user(request: Request) -> dict[str, str]:
+    user = _get_current_user(request)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Please log in to continue.")
+    return user
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+
+
+def _clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+
+
+def _recipe_owner_username(recipe: Recipe, meta: Optional[dict[str, Any]] = None) -> Optional[str]:
+    if recipe.ownerUsername:
+        return recipe.ownerUsername
+    m = meta if meta is not None else _load_meta(recipe.recipeId)
+    val = m.get("ownerUsername")
+    return str(val) if val else None
+
+
+def _is_recipe_owner(recipe: Recipe, user: Optional[dict[str, str]], meta: Optional[dict[str, Any]] = None) -> bool:
+    if not user:
+        return False
+    owner_u = _recipe_owner_username(recipe, meta)
+    return bool(owner_u and owner_u == user["username"])
+
+
+def _can_view_recipe(recipe: Recipe, user: Optional[dict[str, str]], meta: Optional[dict[str, Any]] = None) -> bool:
+    if _is_recipe_owner(recipe, user, meta):
+        return True
+    m = meta if meta is not None else _load_meta(recipe.recipeId)
+    if bool(m.get("notRecipe", False)):
+        return False
+    return recipe.status == "READY"
+
+
 def _prune_expired_media(retention_days: int = MEDIA_RETENTION_DAYS) -> int:
     """Deletes uploaded audio/video files older than retention_days while keeping recipe JSON intact."""
     if retention_days <= 0:
@@ -158,23 +244,17 @@ def _update_meta(recipe_id: str, updates: dict[str, Any]) -> None:
     _save_meta(recipe_id, meta)
 
 
-def _build_curated_recipe(recipe: Recipe) -> Optional[dict[str, Any]]:
-    all_answered = all(bool(q.answer) for q in recipe.questions)
-    if recipe.status != "READY" or not all_answered:
-        return None
-    if not recipe.ingredients and not recipe.steps:
-        return None
-    return {
-        "title": recipe.title,
-        "ingredients": [
-            {"name": i.name, "quantity": i.quantity, "state": i.state}
-            for i in recipe.ingredients
-        ],
-        "steps": [
-            {"step": idx + 1, "text": s.text, "cue": s.cue, "state": s.state}
-            for idx, s in enumerate(recipe.steps)
-        ],
-    }
+def _build_curated_recipe(
+    recipe: Recipe,
+    *,
+    use_llm: bool = False,
+) -> Optional[dict[str, Any]]:
+    return generate_curated_recipe(
+        recipe,
+        model_id=MODEL_ID,
+        use_llm=use_llm,
+        provider=PROVIDER,
+    )
 
 
 def _sync_recipe_display_fields(recipe: Recipe) -> Recipe:
@@ -185,7 +265,14 @@ def _sync_recipe_display_fields(recipe: Recipe) -> Recipe:
     recipe.languageLabel = SUPPORTED_LANGUAGES.get(lang_code) if lang_code else recipe.languageLabel
     recipe.youtubeUrl = recipe.youtubeUrl or meta.get("youtubeUrl")
     recipe.sourceTitle = recipe.sourceTitle or meta.get("sourceTitle")
-    recipe.curatedRecipe = _build_curated_recipe(recipe)
+    recipe.ownerUsername = recipe.ownerUsername or meta.get("ownerUsername")
+    recipe.ownerName = recipe.ownerName or meta.get("ownerName") or recipe.ownerUsername
+    all_answered = all(bool(q.answer) for q in recipe.questions)
+    if recipe.status == "READY" and all_answered:
+        if not recipe.curatedRecipe or not recipe.curatedRecipe.get("steps"):
+            recipe.curatedRecipe = _build_curated_recipe(recipe, use_llm=False)
+    else:
+        recipe.curatedRecipe = None
     return recipe
 
 
@@ -268,6 +355,8 @@ def _save_not_recipe(
             "sourceTitle": meta.get("sourceTitle"),
             "language": lang_code,
             "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
+            "ownerUsername": meta.get("ownerUsername"),
+            "ownerName": meta.get("ownerName"),
             "notRecipe": True,
         }
     )
@@ -301,6 +390,8 @@ def _save_failed_ephemeral(
             "sourceTitle": meta.get("sourceTitle"),
             "language": lang_code,
             "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
+            "ownerUsername": meta.get("ownerUsername"),
+            "ownerName": meta.get("ownerName"),
             "notRecipe": False,
         }
     )
@@ -325,20 +416,28 @@ async def _save_upload_chunked(upload: UploadFile, dest: Path) -> None:
         raise
 
 
-def _serialize_recipe(recipe: Recipe) -> dict[str, Any]:
+def _serialize_recipe(recipe: Recipe, current_user: Optional[dict[str, str]] = None) -> dict[str, Any]:
     data = recipe.model_dump(mode="json")
     meta = _load_meta(recipe.recipeId)
     media_path = _media_file_for(recipe)
     has_media = media_path is not None
     lang_code = meta.get("language")
+    owner_u = _recipe_owner_username(recipe, meta)
+    owner_n = recipe.ownerName or meta.get("ownerName") or owner_u
     data["hasAudio"] = has_media
     data["audioUrl"] = f"/api/audio/{recipe.recipeId}" if has_media else None
     data["mediaType"] = _media_type_for(media_path)
+    data["mediaExpired"] = bool(
+        not has_media and recipe.audioKey and recipe.status in {"READY", "NEEDS_ANSWERS"}
+    )
     data["youtubeUrl"] = meta.get("youtubeUrl")
     data["sourceTitle"] = meta.get("sourceTitle")
     data["language"] = lang_code
     data["languageLabel"] = SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None
     data["notRecipe"] = bool(meta.get("notRecipe", False))
+    data["ownerUsername"] = owner_u
+    data["ownerName"] = owner_n
+    data["isOwner"] = _is_recipe_owner(recipe, current_user, meta)
     return data
 
 
@@ -528,6 +627,11 @@ def _run_pipeline_sync(
             verified_recipe.removedQuestions.extend(removed_qs)
             _log_event(recipe_id, "questions_filtered", removedCount=len(removed_qs))
 
+        if verified_recipe.status == "READY" and all(bool(q.answer) for q in verified_recipe.questions):
+            verified_recipe.curatedRecipe = _build_curated_recipe(
+                verified_recipe, use_llm=(PROVIDER == "ollama")
+            )
+
         _EPHEMERAL_RESULTS.pop(recipe_id, None)
         _update_meta(recipe_id, {"notRecipe": False})
         _save_recipe(verified_recipe)
@@ -582,13 +686,59 @@ def _recipe_thumbnail(recipe: Recipe) -> Optional[str]:
     return None
 
 
+@app.post("/api/auth/register")
+def auth_register(payload: AuthRegisterRequest, response: Response) -> dict[str, Any]:
+    try:
+        user, token = register_user(
+            username=payload.username,
+            password=payload.password,
+            display_name=payload.displayName,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _set_session_cookie(response, token)
+    return {"user": user, "token": token}
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: AuthLoginRequest, response: Response) -> dict[str, Any]:
+    try:
+        user, token = authenticate_user(username=payload.username, password=payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    _set_session_cookie(response, token)
+    return {"user": user, "token": token}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    logout_session(_extract_session_token(request))
+    _clear_session_cookie(response)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    return {"user": user}
+
+
+@app.get("/api/users")
+def list_users() -> list[dict[str, str]]:
+    return list_public_users()
+
+
 @app.get("/api/recipes")
 def list_recipes(
+    request: Request,
     q: Optional[str] = None,
     language: Optional[str] = None,
     status: Optional[str] = None,
+    owner: Optional[str] = None,
+    scope: str = "all",
     curated_only: bool = False,
 ) -> list[dict[str, Any]]:
+    current_user = _get_current_user(request)
     files = sorted(
         (p for p in RECIPES_DIR.glob("*.json") if not p.name.endswith(".meta.json")),
         key=lambda p: p.stat().st_mtime,
@@ -597,12 +747,32 @@ def list_recipes(
     query = (q or "").strip().lower()
     lang_filter = (language or "").strip().lower()
     status_filter = (status or "").strip().upper()
-    out = []
-    for p in files[:60]:
+    owner_filter = (owner or "").strip().lower()
+    scope_clean = (scope or "all").strip().lower()
+
+    recipe_matches: list[dict[str, Any]] = []
+    owner_matches: list[dict[str, Any]] = []
+
+    for p in files[:100]:
         try:
             r = Recipe.model_validate(json.loads(p.read_text(encoding="utf-8")))
             meta = _load_meta(r.recipeId)
             not_recipe = bool(meta.get("notRecipe", False))
+            owner_u = _recipe_owner_username(r, meta)
+            owner_n = r.ownerName or meta.get("ownerName") or owner_u or "Community"
+            is_owner = _is_recipe_owner(r, current_user, meta)
+
+            # Visibility: owner sees all of their own recipes; others ONLY see READY recipes
+            if not is_owner and (not_recipe or r.status != "READY"):
+                continue
+
+            if scope_clean == "mine" and not is_owner:
+                continue
+
+            if owner_filter and owner_filter != "all":
+                if (owner_u or "").lower() != owner_filter:
+                    continue
+
             if curated_only and (not_recipe or r.status not in {"READY", "NEEDS_ANSWERS"}):
                 continue
 
@@ -617,8 +787,9 @@ def list_recipes(
                 if r.title != "Untitled Recipe"
                 else (meta.get("sourceTitle") or r.title)
             )
+            matched_by = "recipe"
             if query:
-                haystack = " ".join(
+                recipe_haystack = " ".join(
                     [
                         label,
                         meta.get("sourceTitle") or "",
@@ -628,42 +799,55 @@ def list_recipes(
                         *(s.quote for s in r.steps),
                     ]
                 ).lower()
-                if query not in haystack:
+                user_haystack = f"{owner_n} {owner_u or ''}".lower()
+                if query in recipe_haystack:
+                    matched_by = "recipe"
+                elif query in user_haystack:
+                    matched_by = "user"
+                else:
                     continue
 
-            out.append(
-                {
-                    "recipeId": r.recipeId,
-                    "title": label,
-                    "status": r.status,
-                    "questionCount": sum(1 for q_item in r.questions if not q_item.answer),
-                    "ingredientCount": len(r.ingredients),
-                    "stepCount": len(r.steps),
-                    "previewIngredients": [i.name for i in r.ingredients[:4]],
-                    "thumbnailUrl": _recipe_thumbnail(r),
-                    "language": lang_code,
-                    "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
-                    "notRecipe": not_recipe,
-                }
-            )
+            card = {
+                "recipeId": r.recipeId,
+                "title": label,
+                "status": r.status,
+                "questionCount": sum(1 for q_item in r.questions if not q_item.answer),
+                "ingredientCount": len(r.ingredients),
+                "stepCount": len(r.steps),
+                "previewIngredients": [i.name for i in r.ingredients[:4]],
+                "thumbnailUrl": _recipe_thumbnail(r),
+                "language": lang_code,
+                "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
+                "notRecipe": not_recipe,
+                "ownerUsername": owner_u,
+                "ownerName": owner_n,
+                "isOwner": is_owner,
+                "matchedBy": matched_by if query else None,
+            }
+            if matched_by == "user":
+                owner_matches.append(card)
+            else:
+                recipe_matches.append(card)
         except Exception:
             continue
-    return out
+    return recipe_matches + owner_matches
 
 
 @app.post("/api/recipes")
 async def create_recipe(
+    request: Request,
     background_tasks: BackgroundTasks,
     media: Optional[UploadFile] = File(default=None),
     transcript: Optional[UploadFile] = File(default=None),
     youtube_url: Optional[str] = Form(default=None),
     language: str = Form(default="auto"),
 ) -> dict[str, Any]:
+    current_user = _require_user(request)
     lang_clean = (language or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
         raise HTTPException(
             status_code=400,
-            detail="Only English (en) and Hindi (hi) are supported.",
+            detail="Only English (en), Hindi (hi), and Telugu (te) are supported.",
         )
 
     yt_clean = (youtube_url or "").strip() or None
@@ -719,6 +903,13 @@ async def create_recipe(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid Transcribe JSON: {exc}")
 
+    _update_meta(
+        recipe_id,
+        {
+            "ownerUsername": current_user["username"],
+            "ownerName": current_user["displayName"],
+        },
+    )
     if lang_clean in SUPPORTED_LANGUAGES:
         _update_meta(recipe_id, {"language": lang_clean})
 
@@ -737,6 +928,8 @@ async def create_recipe(
         status=init_status,
         title=init_title,
         audioKey=audio_key,
+        ownerUsername=current_user["username"],
+        ownerName=current_user["displayName"],
     )
     _save_recipe(initial)
     background_tasks.add_task(
@@ -748,7 +941,7 @@ async def create_recipe(
         yt_clean,
         lang_clean,
     )
-    return _serialize_recipe(initial)
+    return _serialize_recipe(initial, current_user)
 
 
 @app.post("/api/transcribe")
@@ -757,12 +950,12 @@ async def transcribe_voice_clip(
     language: str = Form(default="auto"),
     mode: str = Form(default="transcribe"),
 ) -> dict[str, Any]:
-    """Transcribes a short voice search query or spoken answer via Sarvam AI (Hindi/English)."""
+    """Transcribes a short voice search query or spoken answer via Sarvam AI (English/Hindi/Telugu)."""
     lang_clean = (language or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
         raise HTTPException(
             status_code=400,
-            detail="Only English (en) and Hindi (hi) are supported.",
+            detail="Only English (en), Hindi (hi), and Telugu (te) are supported.",
         )
 
     suffix = Path(audio.filename or "voice.webm").suffix.lower() or ".webm"
@@ -792,42 +985,15 @@ async def transcribe_voice_clip(
             tmp_path.unlink(missing_ok=True)
 
 
-_SARVAM_LANG_MAP = {
-    "en": "en-IN",
-    "hi": "hi-IN",
+_TRANSLATE_LANGUAGES: dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+    "te": "Telugu",
 }
 
 
-def _translate_with_sarvam(text: str, target_lang: str, api_key: str) -> Optional[str]:
-    import httpx
-
-    target_code = _SARVAM_LANG_MAP.get(target_lang)
-    if not target_code:
-        return None
-    # Sarvam mayura:v1 supports up to 1000 chars per request
-    snippet = text[:1000]
-    timeout = httpx.Timeout(connect=30.0, read=45.0, write=30.0, pool=30.0)
-    transport = httpx.HTTPTransport(local_address="0.0.0.0", retries=2)
-    with httpx.Client(timeout=timeout, transport=transport) as client:
-        resp = client.post(
-            "https://api.sarvam.ai/translate",
-            headers={
-                "api-subscription-key": api_key,
-                "Content-Type": "application/json",
-            },
-            json={
-                "input": snippet,
-                "source_language_code": "auto",
-                "target_language_code": target_code,
-                "model": os.environ.get("SARVAM_TRANSLATE_MODEL", "mayura:v1"),
-                "mode": "colloquial",
-                "enable_preprocessing": True,
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    translated = str(data.get("translated_text") or "").strip()
-    return translated or None
+def _translate_with_sarvam(text: str, target_lang: str, _api_key: str = "") -> Optional[str]:
+    return _cloud_translate_with_sarvam(text, target_lang)
 
 
 @app.post("/api/translate")
@@ -835,10 +1001,10 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
     """Translates text into English, Hindi, or Telugu using Sarvam AI (preferred) or local Ollama."""
     text = (payload.text or "").strip()
     lang = (payload.targetLang or "en").strip().lower()
-    if not text or lang not in SUPPORTED_LANGUAGES:
+    if not text or lang not in _TRANSLATE_LANGUAGES:
         raise HTTPException(
             status_code=400,
-            detail="Provide text and a supported targetLang (en or hi).",
+            detail="Provide text and a supported targetLang (en, hi, or te).",
         )
     # Skip translation only when target is English, text is pure ASCII, and force is not requested
     if lang == "en" and text.isascii() and not payload.force:
@@ -864,18 +1030,19 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
     import httpx
     import ollama
 
-    lang_name = SUPPORTED_LANGUAGES[lang]
+    lang_name = _TRANSLATE_LANGUAGES[lang]
     if lang == "en":
         system_prompt = (
-            "The user ONLY speaks Hindi or English (including mixed Hinglish). "
-            "Translate the following spoken cooking answer into concise, clear English (e.g. '2 tbsp', '10 minutes', 'a pinch'). "
-            "Do not interpret words as any other language. Return ONLY the English text, nothing else."
+            "The user speaks English, Hindi, or Telugu (including mixed Hinglish/Tenglish). "
+            "Translate the following cooking phrase or answer into concise, accurate English. "
+            "Preserve any amounts/units exactly. Return ONLY the English text, nothing else."
         )
     else:
+        script_hint = "Devanagari script" if lang == "hi" else "Telugu script"
         system_prompt = (
-            "The user ONLY speaks Hindi or English. "
-            "Translate the following cooking question into natural, friendly Hindi (Devanagari script). "
-            "Keep any quoted original phrase inside quotes as-is. Return ONLY the translated question, nothing else."
+            f"Translate the following cooking phrase, quote, or question accurately into natural {lang_name} ({script_hint}). "
+            "Preserve any cooking terms, quantities, and quoted text faithfully. "
+            f"Return ONLY the translated text in {script_hint}, nothing else."
         )
 
     host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
@@ -903,15 +1070,50 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
 
 
 @app.get("/api/recipes/{recipe_id}")
-def get_recipe(recipe_id: str) -> dict[str, Any]:
+def get_recipe(recipe_id: str, request: Request) -> dict[str, Any]:
+    current_user = _get_current_user(request)
     if recipe_id in _EPHEMERAL_RESULTS:
-        return _EPHEMERAL_RESULTS[recipe_id]
-    return _serialize_recipe(_load_recipe(recipe_id))
+        ephem = _EPHEMERAL_RESULTS[recipe_id]
+        owner_u = ephem.get("ownerUsername")
+        if owner_u and (not current_user or current_user["username"] != owner_u):
+            raise HTTPException(status_code=403, detail="This recipe is private to its owner.")
+        return ephem
+    recipe = _load_recipe(recipe_id)
+    if not _can_view_recipe(recipe, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="This recipe is not ready yet and is only visible to its owner.",
+        )
+    return _serialize_recipe(recipe, current_user)
+
+
+@app.patch("/api/recipes/{recipe_id}")
+def rename_recipe(recipe_id: str, payload: RecipeRenameRequest, request: Request) -> dict[str, Any]:
+    """Allows the recipe owner to rename their recipe at any time."""
+    current_user = _require_user(request)
+    recipe = _load_recipe(recipe_id)
+    if not _is_recipe_owner(recipe, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the recipe owner can rename this recipe.",
+        )
+    new_title = " ".join((payload.title or "").split()).strip()
+    if not new_title:
+        raise HTTPException(status_code=400, detail="Recipe name cannot be empty.")
+    if len(new_title) > 120:
+        raise HTTPException(status_code=400, detail="Recipe name must be 120 characters or fewer.")
+    recipe.title = new_title
+    if isinstance(recipe.curatedRecipe, dict):
+        recipe.curatedRecipe = {**recipe.curatedRecipe, "title": new_title}
+    _save_recipe(recipe)
+    _log_event(recipe_id, "renamed")
+    return _serialize_recipe(recipe, current_user)
 
 
 @app.delete("/api/recipes/{recipe_id}")
-def delete_recipe(recipe_id: str) -> dict[str, Any]:
-    """Privacy delete: removes recipe JSON, metadata, media file, and extracted frames."""
+def delete_recipe(recipe_id: str, request: Request) -> dict[str, Any]:
+    """Privacy delete: only the recipe owner can remove their recipe, media, and frames."""
+    current_user = _require_user(request)
     safe_id = Path(recipe_id).name
     if safe_id != recipe_id:
         raise HTTPException(status_code=400, detail="Invalid recipe ID.")
@@ -922,6 +1124,18 @@ def delete_recipe(recipe_id: str) -> dict[str, Any]:
     )
     if not existed:
         raise HTTPException(status_code=404, detail=f"Recipe '{recipe_id}' not found.")
+    meta = _load_meta(safe_id)
+    owner_u = meta.get("ownerUsername")
+    if _recipe_path(safe_id).is_file():
+        rec = _load_recipe(safe_id)
+        owner_u = _recipe_owner_username(rec, meta)
+    elif safe_id in _EPHEMERAL_RESULTS:
+        owner_u = _EPHEMERAL_RESULTS[safe_id].get("ownerUsername") or owner_u
+    if owner_u != current_user["username"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the recipe owner can delete this recipe.",
+        )
     _EPHEMERAL_RESULTS.pop(safe_id, None)
     _delete_recipe_artifacts(safe_id)
     _log_event(safe_id, "deleted")
@@ -929,21 +1143,42 @@ def delete_recipe(recipe_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/recipes/{recipe_id}/answers")
-def submit_answer(recipe_id: str, payload: AnswerSubmission) -> dict[str, Any]:
+def submit_answer(recipe_id: str, payload: AnswerSubmission, request: Request) -> dict[str, Any]:
+    current_user = _require_user(request)
     recipe = _load_recipe(recipe_id)
+    if not _is_recipe_owner(recipe, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the recipe owner can modify this recipe.",
+        )
     try:
         updated = apply_family_answer(recipe, payload.questionId, payload.answer)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    if updated.status == "READY" and all(bool(q.answer) for q in updated.questions):
+        updated.curatedRecipe = _build_curated_recipe(
+            updated, use_llm=(PROVIDER == "ollama")
+        )
+        _log_event(
+            recipe_id,
+            "curated_generated",
+            curatedSteps=len((updated.curatedRecipe or {}).get("steps", [])),
+        )
     _save_recipe(updated)
-    return _serialize_recipe(updated)
+    return _serialize_recipe(updated, current_user)
 
 
 @app.get("/api/audio/{recipe_id}")
-def get_media(recipe_id: str) -> FileResponse:
+def get_media(recipe_id: str, request: Request) -> FileResponse:
+    current_user = _get_current_user(request)
     recipe = _load_recipe(recipe_id)
+    if not _can_view_recipe(recipe, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="This recipe is not ready yet and is only visible to its owner.",
+        )
     path = _media_file_for(recipe)
     if path is None:
         raise HTTPException(status_code=404, detail="No media file attached to this recipe.")
@@ -957,11 +1192,19 @@ def get_media(recipe_id: str) -> FileResponse:
 
 
 @app.get("/api/frames/{recipe_id}/{frame_name}")
-def get_frame(recipe_id: str, frame_name: str) -> FileResponse:
+def get_frame(recipe_id: str, frame_name: str, request: Request) -> FileResponse:
     safe_recipe = Path(recipe_id).name
     safe_frame = Path(frame_name).name
     if safe_recipe != recipe_id or safe_frame != frame_name or not safe_frame.endswith(".jpg"):
         raise HTTPException(status_code=400, detail="Invalid frame path.")
+    if _recipe_path(safe_recipe).is_file():
+        current_user = _get_current_user(request)
+        recipe = _load_recipe(safe_recipe)
+        if not _can_view_recipe(recipe, current_user):
+            raise HTTPException(
+                status_code=403,
+                detail="This recipe is not ready yet and is only visible to its owner.",
+            )
     path = FRAMES_DIR / safe_recipe / safe_frame
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Frame not found.")
