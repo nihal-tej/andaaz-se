@@ -775,3 +775,41 @@ def test_ingredient_not_named_in_english_quote_is_blocked():
     assert [i.name for i in res.recipe.ingredients] == ["water"]
     assert len(res.rejected) == 1
     assert "not named in quote" in res.rejected[0].reason
+
+
+def test_question_filter_removes_irrelevant_and_duplicate_questions():
+    from agent.question_filter import filter_relevant_questions
+    from agent.schema import FollowUpQuestion, Ingredient
+
+    recipe = Recipe(
+        recipeId="qf-1",
+        status="NEEDS_ANSWERS",
+        title="Fried Potato Patties",
+        audioKey="uploads/qf-1.mp4",
+        ingredients=[
+            Ingredient(name="potato", quantity=None, heardAs="aloo", segmentId=0, start="0.0", state="UNCLEAR"),
+            Ingredient(name="potatoes", quantity=None, heardAs="aloo", segmentId=0, start="0.0", state="UNCLEAR"),
+            Ingredient(name="oil", quantity=None, heardAs="tel", segmentId=0, start="0.0", state="UNCLEAR"),
+            Ingredient(name="oil for frying", quantity=None, heardAs="tel", segmentId=0, start="0.0", state="UNCLEAR"),
+            Ingredient(name="mixing", quantity=None, heardAs="mix", segmentId=0, start="0.0", state="UNCLEAR"),
+            Ingredient(name="salt", quantity=None, heardAs="namak", segmentId=0, start="0.0", state="UNCLEAR"),
+        ],
+        questions=[
+            FollowUpQuestion(id="q1", text="How much potato should be used?", targetType="ingredient", targetIndex=0),
+            FollowUpQuestion(id="q2", text="How much potatoes should be used?", targetType="ingredient", targetIndex=1),
+            FollowUpQuestion(id="q3", text="How much oil should be used?", targetType="ingredient", targetIndex=2),
+            FollowUpQuestion(id="q4", text="How much oil for frying should be used?", targetType="ingredient", targetIndex=3),
+            FollowUpQuestion(id="q5", text="How much mixing should be used?", targetType="ingredient", targetIndex=4),
+            FollowUpQuestion(id="q6", text="Do you like this recipe?"),
+            FollowUpQuestion(id="q7", text="Subscribe to Chef Kitchen."),
+            FollowUpQuestion(id="q8", text="How much salt should be used?", targetType="ingredient", targetIndex=5),
+        ],
+    )
+    cleaned, removed = filter_relevant_questions(recipe, use_llm=False)
+    assert [q.text for q in cleaned.questions] == [
+        "How much potato should be used?",
+        "How much oil should be used?",
+        "How much salt should be used?",
+    ]
+    assert [q.id for q in cleaned.questions] == ["q1", "q2", "q3"]
+    assert len(removed) == 5

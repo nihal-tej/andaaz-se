@@ -236,6 +236,20 @@
         <p class="muted">Items the grounding checker rejected because they could not be verified in the audio.</p>
         <ul id="blocked-list" class="item-list"></ul>
       </section>
+
+      <section id="curated-final-card" class="card curated-final-card hidden">
+        <div class="section-head">
+          <div>
+            <h3>Curated Final Recipe</h3>
+            <p class="muted curated-final-sub">All questions answered — here is your clean, ready-to-cook recipe.</p>
+          </div>
+          <div class="detail-actions">
+            <button type="button" class="btn btn-ghost" onclick="copyCuratedRecipe()">Copy Recipe</button>
+            <button type="button" class="btn btn-primary" onclick="window.print()">Print</button>
+          </div>
+        </div>
+        <div id="curated-final-body"></div>
+      </section>
     </section>
 
     <!-- ==================== COOKING MODE OVERLAY ==================== -->

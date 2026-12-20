@@ -306,6 +306,51 @@ video {
 .blocked-card { border-left: 4px solid #dc2626; margin-top: 16px; }
 .blocked-card h3 { color: var(--danger-ink); }
 .blocked-reason { font-size: 0.84rem; color: var(--danger-ink); margin-top: 4px; }
+.curated-final-card {
+  margin-top: 16px;
+  border: 1.5px solid #bbf7d0;
+  border-left: 4px solid #16a34a;
+  background: linear-gradient(180deg, #f6fef9 0%, #ffffff 100%);
+}
+.curated-final-card h3 { color: var(--heard-ink); }
+.curated-final-sub { margin: 2px 0 0; }
+.curated-final-title {
+  margin: 10px 0 12px;
+  font-size: 1.18rem;
+  color: var(--ink);
+}
+.curated-final-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.45fr;
+  gap: 18px;
+}
+@media (max-width: 760px) { .curated-final-grid { grid-template-columns: 1fr; } }
+.curated-final-grid h5 {
+  margin: 0 0 8px;
+  font-size: 0.9rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.curated-final-list, .curated-final-steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.94rem;
+  line-height: 1.55;
+}
+.curated-final-list li, .curated-final-steps li {
+  margin-bottom: 6px;
+}
+@media print {
+  .topbar, .detail-nav, .audio-bar, #questions-card, #recipe-columns, #blocked-card, .toast, .curated-final-card .detail-actions {
+    display: none !important;
+  }
+  .curated-final-card {
+    border: none;
+    box-shadow: none;
+    background: #fff;
+  }
+}
 .inline-question {
   margin-top: 8px;
   padding: 10px;

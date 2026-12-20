@@ -257,8 +257,20 @@ window.recordQuestionAnswer = function (btn) {
   const form = btn.closest("form");
   const input = form?.querySelector("input[name='answer']");
   if (!input) return;
-  input.focus();
-  showToast("Ready for Wispr Flow — speak your answer; Sarvam AI will translate it to English on Save.");
+  const lang = el("qa-language-select")?.value || "auto";
+  toggleVoiceRecording(
+    btn,
+    lang,
+    async (text, result) => {
+      const englishAnswer = result.translated
+        ? text
+        : await translateToLang(text, "en", true);
+      input.value = englishAnswer || text;
+      input.focus();
+      showToast("Filled answer in English. Review and tap Save.");
+    },
+    "translate"
+  );
 };
 
 function switchPage(page) {
@@ -530,11 +542,7 @@ function renderCookingStep() {
     cueEl.classList.add("hidden");
   }
   const visEl = el("cooking-visual");
-  const visHtml = renderVisualEvidence(st.visualEvidence, `Step ${cookingStepIdx + 1}`);
-  if (visHtml) {
-    visEl.innerHTML = visHtml;
-    visEl.classList.remove("hidden");
-  } else {
+  if (visEl) {
     visEl.innerHTML = "";
     visEl.classList.add("hidden");
   }
@@ -820,7 +828,6 @@ function renderRecipe(recipe) {
               ${youtubeTimeLink(ing.start)}
             </span>
           </div>
-          ${renderVisualEvidence(ing.visualEvidence, ing.name)}
           ${inlineQ}
         </li>`;
         })
@@ -850,7 +857,6 @@ function renderRecipe(recipe) {
               ${youtubeTimeLink(st.start)}
             </span>
           </div>
-          ${renderVisualEvidence(st.visualEvidence, `Step ${idx + 1}`)}
           ${renderInlineQuestion(openQuestionFor("step", idx))}
         </li>`
         )
@@ -881,7 +887,81 @@ function renderRecipe(recipe) {
       blockedList.innerHTML = "";
     }
   }
+
+  renderCuratedFinalRecipe(recipe);
 }
+
+function renderCuratedFinalRecipe(recipe) {
+  const card = el("curated-final-card");
+  const body = el("curated-final-body");
+  if (!card || !body) return;
+
+  const allAnswered = (recipe.questions || []).every((q) => Boolean(q.answer));
+  const hasContent = (recipe.ingredients || []).length > 0 || (recipe.steps || []).length > 0;
+
+  if (recipe.status !== "READY" || !allAnswered || !hasContent) {
+    card.classList.add("hidden");
+    body.innerHTML = "";
+    return;
+  }
+
+  const ingHtml = (recipe.ingredients || []).length
+    ? `<ul class="curated-final-list">${recipe.ingredients
+        .map((ing) => {
+          const shownQty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+          return `<li><strong>${escapeHtml(ing.name)}</strong>${
+            shownQty ? ` — ${escapeHtml(shownQty)}` : ""
+          }</li>`;
+        })
+        .join("")}</ul>`
+    : `<p class="muted">No ingredients listed.</p>`;
+
+  const stepsHtml = (recipe.steps || []).length
+    ? `<ol class="curated-final-steps">${recipe.steps
+        .map(
+          (st) => `<li>${escapeHtml(st.text)}${
+            st.cue ? ` <span class="muted">(Cue: ${escapeHtml(st.cue)})</span>` : ""
+          }</li>`
+        )
+        .join("")}</ol>`
+    : `<p class="muted">No steps listed.</p>`;
+
+  body.innerHTML = `
+    <h4 class="curated-final-title">${escapeHtml(recipe.title)}</h4>
+    <div class="curated-final-grid">
+      <div>
+        <h5>Ingredients</h5>
+        ${ingHtml}
+      </div>
+      <div>
+        <h5>Method</h5>
+        ${stepsHtml}
+      </div>
+    </div>
+  `;
+  card.classList.remove("hidden");
+}
+
+window.copyCuratedRecipe = async function () {
+  const recipe = currentRecipeData;
+  if (!recipe) return;
+  const lines = [recipe.title, "", "Ingredients:"];
+  for (const ing of recipe.ingredients || []) {
+    const qty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+    lines.push(qty ? `- ${ing.name}: ${qty}` : `- ${ing.name}`);
+  }
+  lines.push("", "Method:");
+  (recipe.steps || []).forEach((st, i) => {
+    const cuePart = st.cue ? ` (Cue: ${st.cue})` : "";
+    lines.push(`${i + 1}. ${st.text}${cuePart}`);
+  });
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    showToast("Curated recipe copied to clipboard.");
+  } catch {
+    showToast("Could not copy automatically — select the text to copy.");
+  }
+};
 
 window.submitAnswer = async function (event, questionId) {
   event.preventDefault();
@@ -953,10 +1033,23 @@ el("clear-search-btn").addEventListener("click", () => {
   loadCuratedRecipes();
 });
 
-el("voice-search-btn").addEventListener("click", () => {
-  const input = el("search-input");
-  input.focus();
-  showToast("Ready for Wispr Flow — speak your search; Sarvam AI translates if needed.");
+el("voice-search-btn").addEventListener("click", (e) => {
+  const btn = e.currentTarget;
+  const langFilter = el("filter-language").value;
+  const lang = langFilter && langFilter !== "all" ? langFilter : "auto";
+  toggleVoiceRecording(
+    btn,
+    lang,
+    async (text, result) => {
+      const query = result.translated
+        ? text
+        : await translateToLang(text, "en", true);
+      el("search-input").value = query || text;
+      loadCuratedRecipes();
+      showToast(`Searching for “${query || text}”`);
+    },
+    "translate"
+  );
 });
 
 el("search-form").addEventListener("submit", async (e) => {

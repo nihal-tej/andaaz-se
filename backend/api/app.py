@@ -26,6 +26,7 @@ from agent.extract import (
     extract_and_verify,
 )
 from agent.judge import run_support_judge
+from agent.question_filter import filter_relevant_questions
 from agent.schema import AnswerSubmission, Recipe
 from agent.verify import apply_family_answer
 from api.transcribe_local import (
@@ -157,7 +158,39 @@ def _update_meta(recipe_id: str, updates: dict[str, Any]) -> None:
     _save_meta(recipe_id, meta)
 
 
+def _build_curated_recipe(recipe: Recipe) -> Optional[dict[str, Any]]:
+    all_answered = all(bool(q.answer) for q in recipe.questions)
+    if recipe.status != "READY" or not all_answered:
+        return None
+    if not recipe.ingredients and not recipe.steps:
+        return None
+    return {
+        "title": recipe.title,
+        "ingredients": [
+            {"name": i.name, "quantity": i.quantity, "state": i.state}
+            for i in recipe.ingredients
+        ],
+        "steps": [
+            {"step": idx + 1, "text": s.text, "cue": s.cue, "state": s.state}
+            for idx, s in enumerate(recipe.steps)
+        ],
+    }
+
+
+def _sync_recipe_display_fields(recipe: Recipe) -> Recipe:
+    """Ensures everything displayed in the UI is persisted inside local_data/recipes/{id}.json."""
+    meta = _load_meta(recipe.recipeId)
+    lang_code = recipe.language or meta.get("language")
+    recipe.language = lang_code
+    recipe.languageLabel = SUPPORTED_LANGUAGES.get(lang_code) if lang_code else recipe.languageLabel
+    recipe.youtubeUrl = recipe.youtubeUrl or meta.get("youtubeUrl")
+    recipe.sourceTitle = recipe.sourceTitle or meta.get("sourceTitle")
+    recipe.curatedRecipe = _build_curated_recipe(recipe)
+    return recipe
+
+
 def _save_recipe(recipe: Recipe) -> None:
+    _sync_recipe_display_fields(recipe)
     _recipe_path(recipe.recipeId).write_text(
         json.dumps(recipe.model_dump(mode="json"), indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -485,6 +518,15 @@ def _run_pipeline_sync(
             verified_recipe, judge_flagged = run_support_judge(
                 verified_recipe, model_id=MODEL_ID
             )
+
+        verified_recipe, removed_qs = filter_relevant_questions(
+            verified_recipe,
+            use_llm=(PROVIDER == "ollama"),
+            model_id=MODEL_ID,
+        )
+        if removed_qs:
+            verified_recipe.removedQuestions.extend(removed_qs)
+            _log_event(recipe_id, "questions_filtered", removedCount=len(removed_qs))
 
         _EPHEMERAL_RESULTS.pop(recipe_id, None)
         _update_meta(recipe_id, {"notRecipe": False})

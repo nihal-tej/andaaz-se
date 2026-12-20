@@ -361,6 +361,12 @@ class Recipe(BaseModel):
     steps: list[Step] = Field(default_factory=list)
     questions: list[FollowUpQuestion] = Field(default_factory=list)
     blocked: list[BlockedItem] = Field(default_factory=list)
+    removedQuestions: list[dict[str, str]] = Field(default_factory=list)
+    curatedRecipe: Optional[dict[str, Any]] = None
+    language: Optional[str] = None
+    languageLabel: Optional[str] = None
+    youtubeUrl: Optional[str] = None
+    sourceTitle: Optional[str] = None
     errorMessage: Optional[str] = None
 
     @field_validator("recipeId", "audioKey", mode="before")
@@ -378,7 +384,7 @@ class Recipe(BaseModel):
     def _normalize_error(cls, v: Any) -> Optional[str]:
         return _clean_optional_text(v)
 
-    @field_validator("ingredients", "steps", "questions", "blocked", mode="before")
+    @field_validator("ingredients", "steps", "questions", "blocked", "removedQuestions", mode="before")
     @classmethod
     def _normalize_lists(cls, v: Any) -> Any:
         return _coerce_list(v)
