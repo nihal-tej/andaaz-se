@@ -26,6 +26,7 @@ from agent.stt_api import (
     translate_with_sarvam,
 )
 from agent.verify import apply_family_answer
+from agent.youtube_media import extract_youtube_id
 from api.auth_local import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SEC,
@@ -399,8 +400,8 @@ def _serialize_aws_recipe(
     data["audioUrl"] = audio_url
     data["mediaType"] = media_type
     data["mediaExpired"] = media_expired
-    data["youtubeUrl"] = None
-    data["sourceTitle"] = None
+    data["youtubeUrl"] = recipe.youtubeUrl or item.get("youtubeUrl")
+    data["sourceTitle"] = recipe.sourceTitle or item.get("sourceTitle")
     data["notRecipe"] = bool(item.get("notRecipe", False))
     data["ownerUsername"] = owner_u
     data["ownerName"] = str(owner_n) if owner_n else None
@@ -426,16 +427,24 @@ def _resolve_upload_extension(body: dict[str, Any]) -> str:
     return ext
 
 
-def _invoke_agent_async(recipe_id: str, audio_key: str, lang_choice: str) -> None:
+def _invoke_agent_async(
+    recipe_id: str,
+    audio_key: str,
+    lang_choice: str,
+    *,
+    youtube_url: Optional[str] = None,
+) -> None:
     agent_fn = os.environ.get("AGENT_FUNCTION_NAME", "").strip()
     if not agent_fn:
         raise RuntimeError("AGENT_FUNCTION_NAME is not configured.")
-    payload = {
+    payload: dict[str, Any] = {
         "source": "andaaz-se.api",
         "recipeId": recipe_id,
         "audioKey": audio_key,
         "language": lang_choice,
     }
+    if youtube_url:
+        payload["youtubeUrl"] = youtube_url
     _get_lambda().invoke(
         FunctionName=agent_fn,
         InvocationType="Event",
@@ -623,11 +632,17 @@ def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
         if status_filter and status_filter != "ALL" and r.status != status_filter:
             continue
 
+        label = (
+            r.title
+            if r.title != "Untitled Recipe"
+            else (r.sourceTitle or str(item.get("sourceTitle") or "") or r.title)
+        )
         matched_by = "recipe"
         if query:
             recipe_haystack = " ".join(
                 [
-                    r.title,
+                    label,
+                    r.sourceTitle or str(item.get("sourceTitle") or ""),
                     *(i.name for i in r.ingredients),
                     *(i.heardAs for i in r.ingredients),
                     *(s.text for s in r.steps),
@@ -644,7 +659,7 @@ def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
 
         card = {
             "recipeId": r.recipeId,
-            "title": r.title,
+            "title": label,
             "status": r.status,
             "questionCount": sum(1 for q_item in r.questions if not q_item.answer),
             "ingredientCount": len(r.ingredients),
@@ -693,6 +708,66 @@ def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[s
             event,
             400,
             "Only English (en), Hindi (hi), Telugu (te), or auto are supported.",
+        )
+
+    yt_raw = str(body.get("youtubeUrl") or "").strip()
+    if yt_raw:
+        vid = extract_youtube_id(yt_raw)
+        if not vid:
+            return _error_response(
+                event,
+                400,
+                "Invalid YouTube link. Paste a valid youtube.com/watch?v=... or youtu.be/... URL.",
+            )
+        canonical_url = f"https://youtu.be/{vid}"
+        recipe_id = uuid.uuid4().hex
+        audio_key = f"uploads/{recipe_id}.mp4"
+        table = _get_table()
+        initial = Recipe(
+            recipeId=recipe_id,
+            status="UPLOADING",
+            title="Downloading YouTube audio...",
+            audioKey=audio_key,
+            language=lang_clean if lang_clean in SUPPORTED_LANGUAGES else None,
+            languageLabel=SUPPORTED_LANGUAGES.get(lang_clean) if lang_clean in SUPPORTED_LANGUAGES else None,
+            youtubeUrl=canonical_url,
+            ownerUsername=current_user["username"],
+            ownerName=current_user["displayName"],
+        )
+        now = int(time.time())
+        ddb_item = initial.to_dynamodb_item()
+        ddb_item["notRecipe"] = False
+        ddb_item["createdAt"] = now
+        ddb_item["updatedAt"] = now
+        table.put_item(Item=ddb_item)
+
+        try:
+            _invoke_agent_async(
+                recipe_id, audio_key, lang_clean, youtube_url=canonical_url
+            )
+        except Exception as exc:
+            _log_event(recipe_id, "youtube_agent_invoke_failed", errorType=type(exc).__name__)
+            failed = Recipe(
+                recipeId=recipe_id,
+                status="FAILED",
+                title="Processing failed",
+                audioKey=audio_key,
+                youtubeUrl=canonical_url,
+                ownerUsername=current_user["username"],
+                ownerName=current_user["displayName"],
+                errorMessage="Could not start YouTube recipe processing job.",
+            )
+            ddb_failed = failed.to_dynamodb_item()
+            ddb_failed["createdAt"] = now
+            ddb_failed["updatedAt"] = int(time.time())
+            table.put_item(Item=ddb_failed)
+            return _error_response(event, 502, "Could not start YouTube recipe processing job.")
+
+        _log_event(recipe_id, "youtube_queued", language=lang_clean)
+        return _json_response(
+            event,
+            202,
+            _serialize_aws_recipe(ddb_item, current_user=current_user, include_playback_url=False),
         )
 
     try:
@@ -947,7 +1022,16 @@ def _handle_rename_recipe(
         recipe.curatedRecipe = {**recipe.curatedRecipe, "title": new_title}
 
     ddb_item = recipe.to_dynamodb_item()
-    for copy_key in ("language", "languageLabel", "notRecipe", "createdAt", "ownerUsername", "ownerName"):
+    for copy_key in (
+        "language",
+        "languageLabel",
+        "notRecipe",
+        "createdAt",
+        "ownerUsername",
+        "ownerName",
+        "youtubeUrl",
+        "sourceTitle",
+    ):
         if item.get(copy_key) is not None and ddb_item.get(copy_key) is None:
             ddb_item[copy_key] = item[copy_key]
     ddb_item["updatedAt"] = int(time.time())
@@ -995,6 +1079,8 @@ def _handle_submit_answer(
         updated.languageLabel = SUPPORTED_LANGUAGES.get(lang_code)
     updated.ownerUsername = updated.ownerUsername or item.get("ownerUsername")
     updated.ownerName = updated.ownerName or item.get("ownerName")
+    updated.youtubeUrl = updated.youtubeUrl or item.get("youtubeUrl")
+    updated.sourceTitle = updated.sourceTitle or item.get("sourceTitle")
     updated.curatedRecipe = _build_curated_recipe(
         updated,
         use_llm=(updated.status == "READY"),

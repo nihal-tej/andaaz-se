@@ -875,3 +875,56 @@ def test_telugu_sarvam_lang_and_source_detection():
     assert _detect_sarvam_source_lang("రెండు కప్పుల పాలు") == "te-IN"
     assert _detect_sarvam_source_lang("दो कप दूध") == "hi-IN"
     assert _detect_sarvam_source_lang("boil milk") == "auto"
+
+
+def test_sarvam_mp4_mime_type_and_aws_storage_upload_headers(monkeypatch):
+    import json
+    import agent.stt_api as stt
+
+    assert stt._MIME_BY_EXT[".mp4"] == "audio/mp4"
+    monkeypatch.setenv("SARVAM_API_KEY", "test-key")
+
+    seen_put_headers = {}
+
+    def fake_http_json(url, *, method="GET", headers=None, payload=None, timeout_sec=30):
+        if url.endswith("/speech-to-text/job/v1"):
+            return {"job_id": "job-1", "storage_container_type": "AWS"}
+        if url.endswith("/upload-files"):
+            return {"upload_urls": {"clip.mp4": {"file_url": "https://bucket.s3.amazonaws.com/clip.mp4?sig=1"}}}
+        if url.endswith("/start"):
+            return {"job_state": "Pending"}
+        if url.endswith("/status"):
+            return {"job_state": "Completed", "job_details": [{"outputs": [{"file_name": "0.json"}]}]}
+        if url.endswith("/download-files"):
+            return {"download_urls": {"0.json": {"file_url": "https://bucket.s3.amazonaws.com/0.json?sig=2"}}}
+        raise AssertionError(f"Unexpected URL {url}")
+
+    class _FakeResp:
+        def __init__(self, status=200, body=b""):
+            self.status = status
+            self._body = body
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        if req.get_method() == "PUT":
+            seen_put_headers.update({k.lower(): v for k, v in req.header_items()})
+            return _FakeResp(status=200)
+        payload = json.dumps({"transcript": "boil milk", "language_code": "en-IN", "words": []}).encode("utf-8")
+        return _FakeResp(status=200, body=payload)
+
+    monkeypatch.setattr(stt, "_http_json", fake_http_json)
+    monkeypatch.setattr(stt.urllib.request, "urlopen", fake_urlopen)
+
+    data, lang, _ = stt.transcribe_long_sarvam(b"fake-mp4", "uploads/clip.mp4", "job-1", language="auto")
+    assert seen_put_headers.get("content-type") == "audio/mp4"
+    assert "x-ms-blob-type" not in seen_put_headers
+    assert lang == "en"
+    assert data["status"] == "COMPLETED"

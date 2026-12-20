@@ -176,8 +176,8 @@ Resources:
     Properties:
       CodeUri: .
       Handler: agent.handler.lambda_handler
-      MemorySize: 512
-      Timeout: 120
+      MemorySize: 1024
+      Timeout: 180
       Layers:
         - !Ref StrandsLayerArn
       Environment:
@@ -205,10 +205,11 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt RecipesTable.Arn
-            - Sid: S3AudioReadAccess
+            - Sid: S3AudioUploadsAccess
               Effect: Allow
               Action:
                 - s3:GetObject
+                - s3:PutObject
               Resource: !Sub "${AudioBucket.Arn}/uploads/*"
             - Sid: S3TranscriptStoreAccess
               Effect: Allow

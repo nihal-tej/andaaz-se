@@ -4,7 +4,10 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -23,6 +26,7 @@ from agent.stt_api import (
     transcribe_bytes_with_groq,
     transcribe_long_sarvam,
 )
+from agent.youtube_media import download_youtube_media
 
 logger = logging.getLogger("andaaz_se.agent")
 if not logger.handlers:
@@ -47,6 +51,14 @@ _RECIPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 NOT_RECIPE_MESSAGE = (
     "This does not appear to be a recipe audio or video. Please upload a cooking clip."
 )
+_MEDIA_CONTENT_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4a": "audio/mp4",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+}
 
 _S3_CLIENT = None
 _DDB_TABLE = None
@@ -237,6 +249,8 @@ def _save_recipe_item(
     created_at: Any = None,
     owner_username: Optional[str] = None,
     owner_name: Optional[str] = None,
+    youtube_url: Optional[str] = None,
+    source_title: Optional[str] = None,
     model_id: str = DEFAULT_MODEL_ID,
     region_name: str = DEFAULT_REGION,
     use_curate_llm: bool = False,
@@ -250,6 +264,10 @@ def _save_recipe_item(
         recipe.ownerName = str(owner_name)
     elif recipe.ownerUsername and not recipe.ownerName:
         recipe.ownerName = recipe.ownerUsername
+    if youtube_url and not recipe.youtubeUrl:
+        recipe.youtubeUrl = str(youtube_url)
+    if source_title and not recipe.sourceTitle:
+        recipe.sourceTitle = str(source_title)
     recipe.curatedRecipe = _build_curated_recipe(
         recipe,
         model_id=model_id,
@@ -324,6 +342,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     created_at = existing_item.get("createdAt")
     owner_username = existing_item.get("ownerUsername")
     owner_name = existing_item.get("ownerName")
+    youtube_url = str(evt.get("youtubeUrl") or existing_item.get("youtubeUrl") or "").strip() or None
+    source_title = str(existing_item.get("sourceTitle") or "").strip() or None
     if lang_choice == "auto" and saved_lang in SUPPORTED_LANGUAGES:
         lang_choice = saved_lang
 
@@ -350,6 +370,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             created_at=created_at,
             owner_username=owner_username,
             owner_name=owner_name,
+            youtube_url=youtube_url,
+            source_title=source_title,
         )
         _log_event(recipe_id, "transcribe_failed", elapsedSec=round(time.monotonic() - t0, 2))
         return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
@@ -359,6 +381,47 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return {"ok": True, "recipeId": recipe_id, "ignoredStatus": job_status}
 
     try:
+        if not is_eventbridge and youtube_url:
+            _log_event(recipe_id, "youtube_download_started")
+            _update_stage(table, recipe_id, "UPLOADING", "Downloading YouTube video...")
+            max_mb = int(os.environ.get("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB)))
+            max_bytes = max_mb * 1024 * 1024
+            with tempfile.TemporaryDirectory() as tmpdir:
+                media_path, dl_title, canonical_url = download_youtube_media(
+                    youtube_url,
+                    Path(tmpdir),
+                    recipe_id,
+                    max_duration_sec=MAX_DURATION_SEC,
+                    max_bytes=max_bytes,
+                    prefer_single_stream=not shutil.which("ffmpeg"),
+                )
+                youtube_url = canonical_url
+                if dl_title:
+                    source_title = dl_title
+                ext = media_path.suffix.lower() or ".mp4"
+                audio_key = f"uploads/{recipe_id}{ext}"
+                content_type = _MEDIA_CONTENT_TYPES.get(ext, "application/octet-stream")
+                _get_s3().put_object(
+                    Bucket=bucket,
+                    Key=audio_key,
+                    Body=media_path.read_bytes(),
+                    ContentType=content_type,
+                )
+            table.update_item(
+                Key={"recipeId": recipe_id},
+                UpdateExpression="SET #st = :st, #ti = :ti, audioKey = :ak, youtubeUrl = :yt, sourceTitle = :src, updatedAt = :ts",
+                ExpressionAttributeNames={"#st": "status", "#ti": "title"},
+                ExpressionAttributeValues={
+                    ":st": "TRANSCRIBING",
+                    ":ti": "Transcribing audio...",
+                    ":ak": audio_key,
+                    ":yt": youtube_url,
+                    ":src": source_title,
+                    ":ts": int(time.time()),
+                },
+            )
+            _log_event(recipe_id, "youtube_download_completed", audioKey=audio_key)
+
         if not is_eventbridge:
             _log_event(recipe_id, "stt_started", language=lang_choice)
             transcribe_data, resolved_lang, duration_sec, stt_used = _transcribe_audio_cloud(
@@ -394,6 +457,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
+                youtube_url=youtube_url,
+                source_title=source_title,
             )
             _log_event(recipe_id, "duration_exceeded", durationSec=round(duration_sec, 1))
             return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
@@ -419,6 +484,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
+                youtube_url=youtube_url,
+                source_title=source_title,
             )
             _log_event(recipe_id, "no_speech_detected", wordCount=len(full_text.split()))
             return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
@@ -456,6 +523,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
+                youtube_url=youtube_url,
+                source_title=source_title,
             )
             _log_event(recipe_id, "not_recipe", elapsedSec=round(time.monotonic() - t0, 2))
             return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
@@ -482,6 +551,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
+                youtube_url=youtube_url,
+                source_title=source_title,
             )
             _log_event(recipe_id, "empty_extraction", elapsedSec=round(time.monotonic() - t0, 2))
             return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
@@ -496,7 +567,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         has_heard = any(i.state == "HEARD" for i in verified.ingredients) or any(
             s.state == "HEARD" for s in verified.steps
         )
-        if judge_enabled and has_heard and (time.monotonic() - t0) < 85.0:
+        if judge_enabled and has_heard and (time.monotonic() - t0) < 130.0:
             _update_stage(table, recipe_id, "EXTRACTING", "Verifying quotes with support judge...")
             verified, judge_flagged = run_support_judge(
                 verified,
@@ -508,7 +579,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         # Question relevance filter (deterministic + optional Bedrock check for freeform questions)
         verified, removed_qs = filter_relevant_questions(
             verified,
-            use_llm=((time.monotonic() - t0) < 95.0),
+            use_llm=((time.monotonic() - t0) < 145.0),
             model_id=model_id,
             provider="bedrock",
             region_name=region_name,
@@ -525,9 +596,11 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             created_at=created_at,
             owner_username=owner_username,
             owner_name=owner_name,
+            youtube_url=youtube_url,
+            source_title=source_title,
             model_id=model_id,
             region_name=region_name,
-            use_curate_llm=(verified.status == "READY" and (time.monotonic() - t0) < 105.0),
+            use_curate_llm=(verified.status == "READY" and (time.monotonic() - t0) < 160.0),
         )
         _log_event(
             recipe_id,
@@ -568,5 +641,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             created_at=created_at,
             owner_username=owner_username,
             owner_name=owner_name,
+            youtube_url=youtube_url,
+            source_title=source_title,
         )
         return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}

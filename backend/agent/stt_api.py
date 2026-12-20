@@ -60,7 +60,7 @@ _MIME_BY_EXT = {
     ".aac": "audio/aac",
     ".amr": "audio/amr",
     ".webm": "audio/webm",
-    ".mp4": "video/mp4",
+    ".mp4": "audio/mp4",
 }
 
 
@@ -441,6 +441,7 @@ def transcribe_long_sarvam(
             payload={"job_parameters": job_params},
         )
         job_id = str(created.get("job_id") or "")
+        container_type = str(created.get("storage_container_type") or "").strip().lower()
         if not job_id:
             raise RuntimeError("Sarvam Batch STT did not return a job_id.")
 
@@ -455,15 +456,18 @@ def transcribe_long_sarvam(
         if not upload_url:
             raise RuntimeError("Sarvam Batch STT did not return an upload file_url.")
 
+        put_headers = {
+            "Content-Type": mime,
+            "User-Agent": "AndaazSe/1.0",
+        }
+        if "azure" in container_type or "blob.core.windows.net" in upload_url.lower():
+            put_headers["x-ms-blob-type"] = "BlockBlob"
+
         put_req = urllib.request.Request(
             upload_url,
             data=audio_bytes,
             method="PUT",
-            headers={
-                "Content-Type": mime,
-                "x-ms-blob-type": "BlockBlob",
-                "User-Agent": "AndaazSe/1.0",
-            },
+            headers=put_headers,
         )
         with urllib.request.urlopen(put_req, timeout=60) as put_resp:
             if put_resp.status >= 400:
@@ -523,7 +527,17 @@ def transcribe_long_sarvam(
             raise RuntimeError("Sarvam AI authentication failed (check SARVAM_API_KEY).") from exc
         if exc.code == 429:
             raise RuntimeError("Sarvam AI rate limit reached. Try again shortly.") from exc
-        raise RuntimeError(f"Sarvam AI Batch STT returned HTTP {exc.code}.") from exc
+        detail = ""
+        try:
+            err_raw = exc.read().decode("utf-8", "replace")
+            err_obj = json.loads(err_raw) if err_raw.strip().startswith("{") else {}
+            err_inner = err_obj.get("error") if isinstance(err_obj, dict) else None
+            msg = err_inner.get("message") if isinstance(err_inner, dict) else err_obj.get("detail")
+            if msg:
+                detail = f": {str(msg).strip()[:160]}"
+        except Exception:
+            detail = ""
+        raise RuntimeError(f"Sarvam AI Batch STT returned HTTP {exc.code}{detail}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError("Could not reach Sarvam AI Batch API.") from exc
 

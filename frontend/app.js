@@ -61,12 +61,6 @@ function syncRecipeQueryParam(recipeId) {
 
 function configureUiForMode() {
   if (!IS_AWS_MODE) return;
-  const ytForm = el("youtube-form");
-  if (ytForm) {
-    ytForm.classList.add("hidden");
-    const next = ytForm.nextElementSibling;
-    if (next && next.classList.contains("divider")) next.classList.add("hidden");
-  }
   document.querySelector(".optional-json")?.classList.add("hidden");
   const mediaHint = el("media-name");
   if (mediaHint) {
@@ -785,7 +779,11 @@ async function fetchAndRender(recipeId) {
 
   const pollInterval = IS_AWS_MODE ? 3000 : 1500;
   if (recipe.status === "UPLOADING") {
-    setBanner(IS_AWS_MODE ? "Uploading audio..." : "Downloading video/audio from YouTube...");
+    setBanner(
+      recipe.youtubeUrl || !IS_AWS_MODE
+        ? "Downloading video/audio from YouTube..."
+        : "Uploading audio..."
+    );
     pollTimer = setTimeout(() => fetchAndRender(recipeId), pollInterval);
   } else if (recipe.status === "TRANSCRIBING") {
     setBanner("Transcribing audio with Sarvam AI (EN / HI / TE)...");
@@ -1555,6 +1553,39 @@ async function uploadFileToAws(file, language) {
   }
 }
 
+async function startYoutubeAws(youtubeUrl, language) {
+  setBusy(true);
+  setBanner("Downloading video/audio from YouTube...");
+  try {
+    const res = await apiFetch(apiUrl("/recipes"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        youtubeUrl,
+        language: language || "auto",
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data.detail || "Could not start YouTube processing.";
+      setBanner(msg);
+      showToast(msg);
+      return;
+    }
+    lastListPage = "add";
+    currentRecipeId = data.recipeId;
+    syncRecipeQueryParam(data.recipeId);
+    renderRecipe(data);
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => fetchAndRender(currentRecipeId), 3000);
+  } catch {
+    setBanner("Could not reach the server. Check your connection and API URL.");
+    showToast("Could not reach the server.");
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function startJob(formData, initialMsg) {
   setBusy(true);
   setBanner(initialMsg);
@@ -1700,15 +1731,16 @@ el("status-filters").addEventListener("click", (e) => {
 
 el("youtube-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  if (IS_AWS_MODE) {
-    showToast("YouTube download is only available in local mode. Upload an audio file below.");
-    return;
-  }
   const url = el("youtube-input").value.trim();
   if (!url) return;
+  const langVal = el("language-select").value;
+  if (IS_AWS_MODE) {
+    startYoutubeAws(url, langVal);
+    return;
+  }
   const fd = new FormData();
   fd.append("youtube_url", url);
-  fd.append("language", el("language-select").value);
+  fd.append("language", langVal);
   startJob(fd, "Downloading video/audio from YouTube...");
 });
 

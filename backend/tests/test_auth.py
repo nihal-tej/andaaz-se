@@ -476,9 +476,129 @@ def test_aws_mode_auth_ownership_rename_telugu_and_s3_expiry(monkeypatch):
     assert after_exp["title"] == "Irani Telugu Chai"
 
 
+def test_aws_mode_youtube_link_queues_downloads_to_s3_and_preserves_metadata(monkeypatch, tmp_path):
+    recipes_tbl = _FakeTable("recipeId")
+    users_tbl = _FakeTable("username")
+    sessions_tbl = _FakeTable("token")
+    fake_s3 = _FakeS3()
+    invoked: list[dict[str, Any]] = []
+
+    fake_lambda = types.SimpleNamespace(
+        invoke=lambda FunctionName, InvocationType, Payload: invoked.append(
+            json.loads(Payload.decode("utf-8"))
+        )
+    )
+
+    monkeypatch.setenv("BUCKET_NAME", "andaaz-test-bucket")
+    monkeypatch.setenv("AGENT_FUNCTION_NAME", "andaaz-test-agent")
+    monkeypatch.setenv("ALLOWED_ORIGIN", "https://andaaz-se-lb7pve.amplify.app")
+    monkeypatch.setenv("SARVAM_API_KEY", "dummy-key")
+
+    monkeypatch.setattr(app_mod, "_get_table", lambda: recipes_tbl)
+    monkeypatch.setattr(app_mod, "_get_users_table", lambda: users_tbl)
+    monkeypatch.setattr(app_mod, "_get_sessions_table", lambda: sessions_tbl)
+    monkeypatch.setattr(app_mod, "_get_s3", lambda: fake_s3)
+    monkeypatch.setattr(app_mod, "_get_lambda", lambda: fake_lambda)
+
+    monkeypatch.setattr(agent_handler, "_get_table", lambda *a: recipes_tbl)
+    monkeypatch.setattr(agent_handler, "_get_s3", lambda: fake_s3)
+
+    reg = json.loads(
+        app_mod.lambda_handler(
+            _aws_event("POST", "/auth/register", body={"username": "chef", "password": "secret", "displayName": "Chef"}),
+            None,
+        )["body"]
+    )
+    tok = reg["token"]
+
+    # Invalid URL rejected cleanly
+    bad_yt = app_mod.lambda_handler(
+        _aws_event("POST", "/recipes", body={"youtubeUrl": "https://example.com/video", "language": "en"}, token=tok),
+        None,
+    )
+    assert bad_yt["statusCode"] == 400
+
+    # Valid YouTube link queues AgentFunction immediately
+    res_yt = app_mod.lambda_handler(
+        _aws_event("POST", "/recipes", body={"youtubeUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "language": "en"}, token=tok),
+        None,
+    )
+    assert res_yt["statusCode"] == 202
+    yt_body = json.loads(res_yt["body"])
+    rid = yt_body["recipeId"]
+    assert yt_body["youtubeUrl"] == "https://youtu.be/dQw4w9WgXcQ"
+    assert len(invoked) == 1
+    assert invoked[0]["youtubeUrl"] == "https://youtu.be/dQw4w9WgXcQ"
+
+    # Mock AgentFunction downloading YouTube video -> S3 upload -> STT -> extraction -> READY
+    def _fake_download(url, out_dir, rec_id, **_kwargs):
+        out_file = Path(out_dir) / f"{rec_id}.mp4"
+        out_file.write_bytes(b"fake-yt-mp4")
+        return out_file, "Grandma Crispy Dosa", "https://youtu.be/dQw4w9WgXcQ"
+
+    monkeypatch.setattr(agent_handler, "download_youtube_media", _fake_download)
+    monkeypatch.setattr(
+        agent_handler,
+        "_transcribe_audio_cloud",
+        lambda **kwargs: (
+            {
+                "results": {
+                    "transcripts": [{"transcript": "spread one ladle batter on hot pan"}],
+                    "audio_segments": [
+                        {"id": 0, "start_time": "0.0", "end_time": "3.0", "transcript": "spread one ladle batter on hot pan", "items": [0, 1]},
+                    ],
+                    "items": [
+                        {"start_time": "0.0", "end_time": "1.0", "alternatives": [{"confidence": "0.95", "content": "one"}], "type": "pronunciation"},
+                        {"start_time": "1.1", "end_time": "2.0", "alternatives": [{"confidence": "0.95", "content": "ladle"}], "type": "pronunciation"},
+                    ],
+                }
+            },
+            "en",
+            3.0,
+            "sarvam",
+        ),
+    )
+    monkeypatch.setattr(
+        agent_handler,
+        "extract_and_verify",
+        lambda *a, **kw: types.SimpleNamespace(
+            recipe=Recipe(
+                recipeId=rid,
+                status="READY",
+                title="Crispy Dosa",
+                audioKey=f"uploads/{rid}.mp4",
+                ingredients=[Ingredient(name="batter", quantity="1 ladle", heardAs="one ladle batter", segmentId=0, start="0.0", state="HEARD")],
+            )
+        ),
+    )
+    monkeypatch.setattr(agent_handler, "run_support_judge", lambda r, **kw: (r, 0))
+    monkeypatch.setattr(agent_handler, "filter_relevant_questions", lambda r, **kw: (r, []))
+    monkeypatch.setattr(
+        agent_handler,
+        "_build_curated_recipe",
+        lambda rec, **kw: agent_handler.generate_curated_recipe(rec, use_llm=False),
+    )
+
+    out = agent_handler.lambda_handler(invoked[0], None)
+    assert out["status"] == "READY"
+    assert fake_s3.objects[f"uploads/{rid}.mp4"] == b"fake-yt-mp4"
+
+    fetched = json.loads(
+        app_mod.lambda_handler(_aws_event("GET", f"/recipes/{rid}", token=tok), None)["body"]
+    )
+    assert fetched["youtubeUrl"] == "https://youtu.be/dQw4w9WgXcQ"
+    assert fetched["sourceTitle"] == "Grandma Crispy Dosa"
+    assert fetched["hasAudio"] is True
+    assert fetched["mediaType"] == "video"
+    assert fetched["ownerUsername"] == "chef"
+
+
 def test_template_s3_lifecycle_deletes_uploaded_media_after_7_days():
     tpl_path = Path(__file__).resolve().parents[1] / "template.yaml"
     tpl_text = tpl_path.read_text(encoding="utf-8")
     assert "Prefix: uploads/" in tpl_text
     assert "Prefix: transcripts/" in tpl_text
     assert "ExpirationInDays: 7" in tpl_text
+    assert "s3:PutObject" in tpl_text
+    req_text = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
+    assert "yt-dlp" in req_text
