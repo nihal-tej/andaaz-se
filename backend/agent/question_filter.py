@@ -7,6 +7,8 @@ import os
 import re
 from typing import Any, Callable, Optional
 
+from agent import extract as _extract_mod
+from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION
 from agent.schema import FollowUpQuestion, Recipe
 from agent.verify import normalize_text
 
@@ -180,11 +182,40 @@ def _llm_is_relevant(
     return bool(parsed.get("relevant", True))
 
 
+def _llm_is_relevant_bedrock(
+    question_text: str,
+    recipe_title: str,
+    ingredient_names: list[str],
+    model_id: str,
+    region_name: str,
+) -> bool:
+    client = _extract_mod._get_bedrock_client(region_name)
+    user_prompt = (
+        f"Recipe: {recipe_title}\n"
+        f"Ingredients: {', '.join(ingredient_names[:15])}\n"
+        f"Question: {question_text}"
+    )
+    resp = client.converse(
+        modelId=model_id,
+        system=[{"text": _LLM_FILTER_PROMPT}],
+        messages=[{"role": "user", "content": [{"text": user_prompt}]}],
+        inferenceConfig={"temperature": 0.0, "maxTokens": 80},
+    )
+    blocks = resp.get("output", {}).get("message", {}).get("content", [])
+    content = "\n".join(
+        b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
+    )
+    parsed: dict[str, Any] = json.loads(_extract_json_object(content or "{}"))
+    return bool(parsed.get("relevant", True))
+
+
 def filter_relevant_questions(
     recipe: Recipe,
     use_llm: bool = False,
-    model_id: str = DEFAULT_FILTER_MODEL,
+    model_id: Optional[str] = None,
     llm_check_fn: Optional[Callable[[str, str, list[str]], bool]] = None,
+    provider: Optional[str] = None,
+    region_name: str = DEFAULT_REGION,
 ) -> tuple[Recipe, list[dict[str, str]]]:
     """
     Checks every follow-up question for relevance and removes non-questions,
@@ -199,6 +230,13 @@ def filter_relevant_questions(
     seen_ing_bases: set[str] = set()
     ing_names = [i.name for i in updated.ingredients]
 
+    active_provider = (provider or os.environ.get("MODEL_PROVIDER", "ollama")).strip().lower()
+    active_model = model_id or (
+        os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
+        if active_provider == "bedrock"
+        else os.environ.get("OLLAMA_MODEL", DEFAULT_FILTER_MODEL)
+    )
+
     for q in updated.questions:
         drop_reason = _deterministic_drop_reason(
             q, updated, seen_q_norms, seen_target_keys, seen_ing_bases
@@ -210,11 +248,20 @@ def filter_relevant_questions(
         # Run LLM check only on untargeted (freeform) questions to avoid dropping grounded verifier questions
         if q.targetType is None and (use_llm or llm_check_fn is not None):
             try:
-                is_rel = (
-                    llm_check_fn(q.text, updated.title, ing_names)
-                    if llm_check_fn is not None
-                    else _llm_is_relevant(q.text, updated.title, ing_names, model_id=model_id)
-                )
+                if llm_check_fn is not None:
+                    is_rel = llm_check_fn(q.text, updated.title, ing_names)
+                elif active_provider == "bedrock":
+                    is_rel = _llm_is_relevant_bedrock(
+                        q.text,
+                        updated.title,
+                        ing_names,
+                        model_id=active_model,
+                        region_name=region_name,
+                    )
+                else:
+                    is_rel = _llm_is_relevant(
+                        q.text, updated.title, ing_names, model_id=active_model
+                    )
             except Exception as exc:
                 logger.warning("Question relevance LLM skipped (%s)", type(exc).__name__)
                 is_rel = True

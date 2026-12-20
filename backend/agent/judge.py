@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
 import os
 import re
 from typing import Any, Callable, Optional
 
+from agent import extract as _extract_mod
+from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION
 from agent.schema import FollowUpQuestion, Recipe
 from agent.verify import normalize_text
 
@@ -40,6 +43,23 @@ def _extract_json_object(raw_text: str) -> str:
     return text
 
 
+def _parse_judge_json(raw_content: str) -> tuple[str, str]:
+    parsed: dict[str, Any] = json.loads(_extract_json_object(raw_content or "{}"))
+    verdict = str(parsed.get("verdict") or "unsure").strip().lower()
+    if verdict not in {"yes", "no", "unsure"}:
+        verdict = "unsure"
+    reason = str(parsed.get("reason") or "").strip()
+    return verdict, reason
+
+
+def _judge_user_prompt(item_type: str, claim: str, quote: str) -> str:
+    return (
+        f"Type: {item_type}\n"
+        f"Extracted English claim: {claim}\n"
+        f"Spoken quote (original language): {quote}"
+    )
+
+
 def _call_ollama_judge(item_type: str, claim: str, quote: str, model_id: str) -> tuple[str, str]:
     import httpx
     import ollama
@@ -48,16 +68,11 @@ def _call_ollama_judge(item_type: str, claim: str, quote: str, model_id: str) ->
     timeout = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
     client = ollama.Client(host=host, timeout=timeout)
 
-    user_prompt = (
-        f"Type: {item_type}\n"
-        f"Extracted English claim: {claim}\n"
-        f"Spoken quote (original language): {quote}"
-    )
     response = client.chat(
         model=model_id,
         messages=[
             {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": _judge_user_prompt(item_type, claim, quote)},
         ],
         format="json",
         options={"temperature": 0.0, "num_predict": 120},
@@ -65,21 +80,40 @@ def _call_ollama_judge(item_type: str, claim: str, quote: str, model_id: str) ->
     )
     msg = response.get("message") if isinstance(response, dict) else getattr(response, "message", None)
     content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
-    parsed: dict[str, Any] = json.loads(_extract_json_object(content or "{}"))
-    verdict = str(parsed.get("verdict") or "unsure").strip().lower()
-    if verdict not in {"yes", "no", "unsure"}:
-        verdict = "unsure"
-    reason = str(parsed.get("reason") or "").strip()
-    return verdict, reason
+    return _parse_judge_json(content)
+
+
+def _call_bedrock_judge(
+    item_type: str,
+    claim: str,
+    quote: str,
+    model_id: str,
+    region_name: str,
+) -> tuple[str, str]:
+    client = _extract_mod._get_bedrock_client(region_name)
+    response = client.converse(
+        modelId=model_id,
+        system=[{"text": _JUDGE_SYSTEM_PROMPT}],
+        messages=[{"role": "user", "content": [{"text": _judge_user_prompt(item_type, claim, quote)}]}],
+        inferenceConfig={"temperature": 0.0, "maxTokens": 150},
+    )
+    blocks = response.get("output", {}).get("message", {}).get("content", [])
+    content = "\n".join(
+        b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
+    )
+    return _parse_judge_json(content)
 
 
 def run_support_judge(
     recipe: Recipe,
     judge_fn: Optional[Callable[[str, str, str], tuple[str, str]]] = None,
-    model_id: str = DEFAULT_JUDGE_MODEL,
+    model_id: Optional[str] = None,
+    provider: Optional[str] = None,
+    region_name: str = DEFAULT_REGION,
 ) -> tuple[Recipe, int]:
     """
     Runs a second-pass semantic check on every HEARD ingredient and step.
+    Supports local Ollama, AWS Bedrock (with bounded concurrency), or an injected judge_fn.
     Any item judged 'no' or 'unsure' is downgraded to UNCLEAR with a follow-up question.
     Returns (updated_recipe, flagged_count).
     """
@@ -102,17 +136,63 @@ def run_support_judge(
             )
         )
 
-    checker = judge_fn or (lambda t, c, q: _call_ollama_judge(t, c, q, model_id=model_id))
+    active_provider = (provider or os.environ.get("MODEL_PROVIDER", "ollama")).strip().lower()
+    active_model = model_id or (
+        os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
+        if active_provider == "bedrock"
+        else os.environ.get("OLLAMA_MODEL", DEFAULT_JUDGE_MODEL)
+    )
+
+    if judge_fn is not None:
+        checker = judge_fn
+        use_parallel = False
+    elif active_provider == "bedrock":
+        checker = lambda t, c, q: _call_bedrock_judge(
+            t, c, q, model_id=active_model, region_name=region_name
+        )
+        use_parallel = True
+    else:
+        checker = lambda t, c, q: _call_ollama_judge(t, c, q, model_id=active_model)
+        use_parallel = False
+
+    tasks: list[tuple[str, int, str, str]] = []
+    for idx, ing in enumerate(updated.ingredients):
+        if ing.state == "HEARD":
+            claim = f"{ing.quantity} {ing.name}".strip() if ing.quantity else ing.name
+            tasks.append(("ingredient", idx, claim, ing.heardAs))
+    for idx, step in enumerate(updated.steps):
+        if step.state == "HEARD":
+            tasks.append(("step", idx, step.text, step.quote))
+
+    verdicts: dict[tuple[str, int], tuple[str, str]] = {}
+    if use_parallel and len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            future_map = {
+                pool.submit(checker, item_type, claim, quote): (item_type, idx)
+                for item_type, idx, claim, quote in tasks
+            }
+            for fut in as_completed(future_map, timeout=25):
+                item_type, idx = future_map[fut]
+                try:
+                    verdicts[(item_type, idx)] = fut.result()
+                except Exception as exc:
+                    logger.warning(
+                        "Support judge skipped %s %d (%s)", item_type, idx, type(exc).__name__
+                    )
+    else:
+        for item_type, idx, claim, quote in tasks:
+            try:
+                verdicts[(item_type, idx)] = checker(item_type, claim, quote)
+            except Exception as exc:
+                logger.warning(
+                    "Support judge skipped %s %d (%s)", item_type, idx, type(exc).__name__
+                )
 
     for idx, ing in enumerate(updated.ingredients):
-        if ing.state != "HEARD":
+        res = verdicts.get(("ingredient", idx))
+        if not res:
             continue
-        claim = f"{ing.quantity} {ing.name}".strip() if ing.quantity else ing.name
-        try:
-            verdict, reason = checker("ingredient", claim, ing.heardAs)
-        except Exception as exc:
-            logger.warning("Support judge skipped ingredient %d (%s)", idx, type(exc).__name__)
-            continue
+        verdict, reason = res
         if verdict in {"no", "unsure"}:
             ing.state = "UNCLEAR"
             flagged += 1
@@ -124,13 +204,10 @@ def run_support_judge(
             )
 
     for idx, step in enumerate(updated.steps):
-        if step.state != "HEARD":
+        res = verdicts.get(("step", idx))
+        if not res:
             continue
-        try:
-            verdict, reason = checker("step", step.text, step.quote)
-        except Exception as exc:
-            logger.warning("Support judge skipped step %d (%s)", idx, type(exc).__name__)
-            continue
+        verdict, reason = res
         if verdict in {"no", "unsure"}:
             step.state = "UNCLEAR"
             flagged += 1

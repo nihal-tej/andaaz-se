@@ -1,161 +1,201 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
-import mimetypes
 import os
-import shutil
-import tempfile
+import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from pydantic import ValidationError
 
-from pydantic import BaseModel
-
-load_dotenv(Path(__file__).resolve().parents[2] / ".env")
-
-from agent.extract import (
-    DEFAULT_MODEL_ID,
-    DEFAULT_OLLAMA_MODEL,
-    extract_and_verify,
-)
-from agent.judge import run_support_judge
-from agent.question_filter import filter_relevant_questions
 from agent.schema import AnswerSubmission, Recipe
+from agent.stt_api import (
+    resolve_stt_provider,
+    transcribe_bytes_with_groq,
+    transcribe_short_sarvam,
+    translate_with_sarvam,
+)
 from agent.verify import apply_family_answer
-from api.transcribe_local import (
-    ALLOWED_LANGUAGE_CHOICES,
-    MAX_DURATION_SEC,
-    SUPPORTED_LANGUAGES,
-    get_audio_duration,
-    transcribe_audio_to_aws_json,
-    transcribe_voice_clip_sarvam,
+
+_IS_AWS_MODE = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME")) or (
+    os.environ.get("APP_MODE", "").strip().lower() == "aws"
 )
-from api.video_local import (
-    DEFAULT_VISION_MODEL,
-    analyze_video_segments,
-    attach_visual_evidence,
-    has_video_stream,
-)
-from api.youtube_local import download_youtube_audio, extract_youtube_id
 
-BACKEND_DIR = Path(__file__).resolve().parent.parent
-ROOT_DIR = BACKEND_DIR.parent
-DATA_DIR = ROOT_DIR / "local_data"
-AUDIO_DIR = DATA_DIR / "audio"
-RECIPES_DIR = DATA_DIR / "recipes"
-FRAMES_DIR = DATA_DIR / "frames"
-FRONTEND_DIR = ROOT_DIR / "frontend"
+logger = logging.getLogger("andaaz_se.api")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO)
+logger.setLevel(logging.INFO)
 
-AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-RECIPES_DIR.mkdir(parents=True, exist_ok=True)
-FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
+DEFAULT_MODEL_ID = os.environ.get("MODEL_ID", "global.amazon.nova-2-lite-v1:0")
+DEFAULT_LANGUAGES = os.environ.get("LANGUAGES", "en-IN,hi-IN")
+JOB_PREFIX = os.environ.get("TRANSCRIBE_JOB_PREFIX", "andaaz-se-")
 
-MAX_MEDIA_MB = int(os.environ.get("MAX_UPLOAD_MB", "10"))
-MAX_MEDIA_BYTES = MAX_MEDIA_MB * 1024 * 1024
-MEDIA_RETENTION_DAYS = int(os.environ.get("MEDIA_RETENTION_DAYS", "7"))
-ENABLE_SUPPORT_JUDGE = os.environ.get("ENABLE_SUPPORT_JUDGE", "true").lower() in {
-    "1", "true", "yes", "on"
+SUPPORTED_LANGUAGES: dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+}
+ALLOWED_LANGUAGE_CHOICES = {"auto", *SUPPORTED_LANGUAGES.keys()}
+LANG_TO_TRANSCRIBE: dict[str, str] = {
+    "en": "en-IN",
+    "hi": "hi-IN",
 }
 
-logger = logging.getLogger("andaaz_se")
-
-NOT_RECIPE_MESSAGE = (
-    "This does not appear to be a recipe video or audio. Please upload a recipe video."
-)
-
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp"}
-ALLOWED_MEDIA_EXTENSIONS = {
-    ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".webm", ".amr",
-    ".mp4", ".mov", ".m4v", ".mkv", ".aac",
+AWS_MEDIA_FORMATS: dict[str, str] = {
+    ".m4a": "m4a",
+    ".mp3": "mp3",
+    ".wav": "wav",
+    ".flac": "flac",
+    ".ogg": "ogg",
+    ".aac": "aac",
+    ".amr": "amr",
+    ".webm": "webm",
+    ".mp4": "mp4",
 }
-MEDIA_MIME_OVERRIDES = {
-    ".mp4": "video/mp4",
-    ".m4v": "video/mp4",
-    ".mov": "video/quicktime",
-    ".webm": "video/webm",
-    ".mkv": "video/x-matroska",
-    ".avi": "video/x-msvideo",
-    ".m4a": "audio/mp4",
-    ".mp3": "audio/mpeg",
-    ".wav": "audio/wav",
-    ".flac": "audio/flac",
-    ".ogg": "audio/ogg",
-    ".amr": "audio/amr",
-    ".aac": "audio/aac",
-}
+_GROQ_ALLOWED_EXTS = {".m4a", ".mp3", ".wav", ".flac", ".ogg", ".webm", ".mp4"}
+_RECIPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAX_VOICE_CLIP_BYTES = 2 * 1024 * 1024
+_MAX_TRANSLATE_CHARS = 500
 
-PROVIDER = os.environ.get("MODEL_PROVIDER", "ollama").lower()
-MODEL_ID = (
-    os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
-    if PROVIDER == "ollama"
-    else os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
-)
-
-app = FastAPI(title="Andaaz Se Local API")
-
-# Holds transient non-recipe / failure results so active polling can show the message
-# without persisting invalid items into local_data/.
-_EPHEMERAL_RESULTS: dict[str, dict[str, Any]] = {}
-_TRANSLATION_CACHE: dict[tuple[str, str], str] = {}
+_S3_CLIENT = None
+_DDB_TABLE = None
+_TRANSCRIBE_CLIENT = None
+_LAMBDA_CLIENT = None
+_BEDROCK_CLIENT = None
 
 
-class TranslateRequest(BaseModel):
-    text: str
-    targetLang: str = "en"
-    force: bool = False
-
-
-def _prune_expired_media(retention_days: int = MEDIA_RETENTION_DAYS) -> int:
-    """Deletes uploaded audio/video files older than retention_days while keeping recipe JSON intact."""
-    if retention_days <= 0:
-        return 0
-    cutoff = time.time() - (retention_days * 86400)
-    removed = 0
-    for media_file in AUDIO_DIR.iterdir():
-        if media_file.is_file() and media_file.stat().st_mtime < cutoff:
-            media_file.unlink(missing_ok=True)
-            removed += 1
-    return removed
-
-
-_prune_expired_media()
-
-
-def _recipe_path(recipe_id: str) -> Path:
-    return RECIPES_DIR / f"{recipe_id}.json"
-
-
-def _meta_path(recipe_id: str) -> Path:
-    return RECIPES_DIR / f"{recipe_id}.meta.json"
-
-
-def _save_meta(recipe_id: str, meta: dict[str, Any]) -> None:
-    _meta_path(recipe_id).write_text(
-        json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-
-
-def _load_meta(recipe_id: str) -> dict[str, Any]:
-    path = _meta_path(recipe_id)
-    if not path.is_file():
-        return {}
+def _allowed_aws_extensions() -> set[str]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        provider = resolve_stt_provider()
+        if provider == "groq":
+            return _GROQ_ALLOWED_EXTS
+    except RuntimeError:
+        pass
+    if os.environ.get("TRANSCRIPTION_MODE", "").strip().lower() == "transcribe":
+        return {".m4a", ".mp3", ".wav", ".flac", ".ogg", ".amr", ".webm", ".mp4"}
+    return set(AWS_MEDIA_FORMATS.keys())
+
+
+def _get_s3():
+    global _S3_CLIENT
+    if _S3_CLIENT is None:
+        _S3_CLIENT = boto3.client("s3", region_name=os.environ.get("AWS_REGION", AWS_REGION))
+    return _S3_CLIENT
+
+
+def _get_table():
+    global _DDB_TABLE
+    name = os.environ.get("TABLE_NAME", "")
+    if _DDB_TABLE is None or _DDB_TABLE.name != name:
+        _DDB_TABLE = boto3.resource(
+            "dynamodb", region_name=os.environ.get("AWS_REGION", AWS_REGION)
+        ).Table(name)
+    return _DDB_TABLE
+
+
+def _get_transcribe():
+    global _TRANSCRIBE_CLIENT
+    if _TRANSCRIBE_CLIENT is None:
+        _TRANSCRIBE_CLIENT = boto3.client(
+            "transcribe", region_name=os.environ.get("AWS_REGION", AWS_REGION)
+        )
+    return _TRANSCRIBE_CLIENT
+
+
+def _get_lambda():
+    global _LAMBDA_CLIENT
+    if _LAMBDA_CLIENT is None:
+        _LAMBDA_CLIENT = boto3.client(
+            "lambda", region_name=os.environ.get("AWS_REGION", AWS_REGION)
+        )
+    return _LAMBDA_CLIENT
+
+
+def _get_bedrock():
+    global _BEDROCK_CLIENT
+    if _BEDROCK_CLIENT is None:
+        _BEDROCK_CLIENT = boto3.client(
+            "bedrock-runtime",
+            region_name=os.environ.get("AWS_REGION", AWS_REGION),
+            config=Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 2}),
+        )
+    return _BEDROCK_CLIENT
+
+
+def _max_upload_mb() -> int:
+    return int(os.environ.get("MAX_UPLOAD_MB", "10"))
+
+
+def _max_upload_bytes() -> int:
+    return _max_upload_mb() * 1024 * 1024
+
+
+def _upload_ttl() -> int:
+    return int(os.environ.get("PRESIGNED_UPLOAD_TTL", "900"))
+
+
+def _playback_ttl() -> int:
+    return int(os.environ.get("PRESIGNED_PLAYBACK_TTL", "3600"))
+
+
+def _log_event(recipe_id: str, stage: str, **fields: Any) -> None:
+    """Privacy-safe structured log: never logs raw transcript text or secrets."""
+    payload = {"recipeId": recipe_id, "stage": stage, **fields}
+    logger.info(json.dumps(payload, ensure_ascii=False))
+
+
+def _cors_headers(event: dict[str, Any]) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    allowed_origin = os.environ.get("ALLOWED_ORIGIN", "").strip().rstrip("/")
+    if not allowed_origin or allowed_origin == "*":
+        return headers
+    req_headers = event.get("headers") or {}
+    req_origin = next(
+        (str(v).strip().rstrip("/") for k, v in req_headers.items() if k.lower() == "origin"),
+        "",
+    )
+    if req_origin and req_origin == allowed_origin:
+        headers["Access-Control-Allow-Origin"] = allowed_origin
+        headers["Access-Control-Allow-Methods"] = "GET,POST,DELETE,OPTIONS"
+        headers["Access-Control-Allow-Headers"] = "Content-Type,Authorization"
+        headers["Vary"] = "Origin"
+    return headers
+
+
+def _json_response(
+    event: dict[str, Any],
+    status_code: int,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "statusCode": status_code,
+        "headers": _cors_headers(event),
+        "body": json.dumps(payload, ensure_ascii=False),
+    }
+
+
+def _error_response(event: dict[str, Any], status_code: int, detail: str) -> dict[str, Any]:
+    return _json_response(event, status_code, {"detail": detail})
+
+
+def _parse_json_body(event: dict[str, Any]) -> dict[str, Any]:
+    raw_body = event.get("body")
+    if not raw_body:
         return {}
-
-
-def _update_meta(recipe_id: str, updates: dict[str, Any]) -> None:
-    meta = _load_meta(recipe_id)
-    meta.update(updates)
-    _save_meta(recipe_id, meta)
+    if event.get("isBase64Encoded"):
+        raw_body = base64.b64decode(raw_body).decode("utf-8")
+    parsed = json.loads(raw_body)
+    if not isinstance(parsed, dict):
+        raise ValueError("Request body must be a JSON object.")
+    return parsed
 
 
 def _build_curated_recipe(recipe: Recipe) -> Optional[dict[str, Any]]:
@@ -177,699 +217,519 @@ def _build_curated_recipe(recipe: Recipe) -> Optional[dict[str, Any]]:
     }
 
 
-def _sync_recipe_display_fields(recipe: Recipe) -> Recipe:
-    """Ensures everything displayed in the UI is persisted inside local_data/recipes/{id}.json."""
-    meta = _load_meta(recipe.recipeId)
-    lang_code = recipe.language or meta.get("language")
-    recipe.language = lang_code
-    recipe.languageLabel = SUPPORTED_LANGUAGES.get(lang_code) if lang_code else recipe.languageLabel
-    recipe.youtubeUrl = recipe.youtubeUrl or meta.get("youtubeUrl")
-    recipe.sourceTitle = recipe.sourceTitle or meta.get("sourceTitle")
+def _serialize_aws_recipe(
+    item: dict[str, Any],
+    *,
+    include_playback_url: bool = True,
+) -> dict[str, Any]:
+    recipe = Recipe.from_dynamodb_item(item)
+    lang_code = recipe.language or item.get("language")
+    if lang_code:
+        recipe.language = lang_code
+        recipe.languageLabel = SUPPORTED_LANGUAGES.get(lang_code) or recipe.languageLabel
     recipe.curatedRecipe = _build_curated_recipe(recipe)
-    return recipe
-
-
-def _save_recipe(recipe: Recipe) -> None:
-    _sync_recipe_display_fields(recipe)
-    _recipe_path(recipe.recipeId).write_text(
-        json.dumps(recipe.model_dump(mode="json"), indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-
-def _load_recipe(recipe_id: str) -> Recipe:
-    path = _recipe_path(recipe_id)
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail=f"Recipe '{recipe_id}' not found.")
-    return Recipe.model_validate(json.loads(path.read_text(encoding="utf-8")))
-
-
-def _media_file_for(recipe: Recipe) -> Optional[Path]:
-    if not recipe.audioKey:
-        return None
-    candidate = AUDIO_DIR / Path(recipe.audioKey).name
-    return candidate if candidate.is_file() else None
-
-
-def _media_type_for(path: Optional[Path]) -> Optional[str]:
-    if path is None:
-        return None
-    return "video" if path.suffix.lower() in VIDEO_EXTENSIONS else "audio"
-
-
-def _extract_transcript_text(transcribe_data: dict[str, Any]) -> str:
-    results = transcribe_data.get("results") or {}
-    parts: list[str] = []
-    for t in results.get("transcripts") or []:
-        if isinstance(t, dict) and t.get("transcript"):
-            parts.append(str(t["transcript"]))
-    if not parts:
-        for seg in results.get("audio_segments") or []:
-            if isinstance(seg, dict) and seg.get("transcript"):
-                parts.append(str(seg["transcript"]))
-    return " ".join(parts).strip()
-
-
-def _delete_recipe_artifacts(recipe_id: str, media_path: Optional[Path] = None) -> None:
-    """Removes any persisted recipe JSON, metadata, media file, and extracted frames."""
-    _recipe_path(recipe_id).unlink(missing_ok=True)
-    _meta_path(recipe_id).unlink(missing_ok=True)
-    if media_path is not None:
-        media_path.unlink(missing_ok=True)
-    for leftover in AUDIO_DIR.glob(f"{recipe_id}.*"):
-        leftover.unlink(missing_ok=True)
-    frames_dir = FRAMES_DIR / recipe_id
-    if frames_dir.is_dir():
-        shutil.rmtree(frames_dir, ignore_errors=True)
-
-
-def _save_not_recipe(
-    recipe_id: str,
-    audio_key: str,
-    detail: str = NOT_RECIPE_MESSAGE,
-    media_path: Optional[Path] = None,
-) -> None:
-    meta = _load_meta(recipe_id)
-    lang_code = meta.get("language")
-    failed = Recipe(
-        recipeId=recipe_id,
-        status="FAILED",
-        title="Not a Recipe Video",
-        audioKey=audio_key,
-        errorMessage=detail,
-    )
-    payload = failed.model_dump(mode="json")
-    payload.update(
-        {
-            "hasAudio": False,
-            "audioUrl": None,
-            "mediaType": None,
-            "youtubeUrl": meta.get("youtubeUrl"),
-            "sourceTitle": meta.get("sourceTitle"),
-            "language": lang_code,
-            "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
-            "notRecipe": True,
-        }
-    )
-    _delete_recipe_artifacts(recipe_id, media_path)
-    _EPHEMERAL_RESULTS[recipe_id] = payload
-
-
-def _save_failed_ephemeral(
-    recipe_id: str,
-    audio_key: str,
-    title: str,
-    detail: str,
-    media_path: Optional[Path] = None,
-) -> None:
-    meta = _load_meta(recipe_id)
-    lang_code = meta.get("language")
-    failed = Recipe(
-        recipeId=recipe_id,
-        status="FAILED",
-        title=title,
-        audioKey=audio_key,
-        errorMessage=detail,
-    )
-    payload = failed.model_dump(mode="json")
-    payload.update(
-        {
-            "hasAudio": False,
-            "audioUrl": None,
-            "mediaType": None,
-            "youtubeUrl": meta.get("youtubeUrl"),
-            "sourceTitle": meta.get("sourceTitle"),
-            "language": lang_code,
-            "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
-            "notRecipe": False,
-        }
-    )
-    _delete_recipe_artifacts(recipe_id, media_path)
-    _EPHEMERAL_RESULTS[recipe_id] = payload
-
-
-async def _save_upload_chunked(upload: UploadFile, dest: Path) -> None:
-    written = 0
-    try:
-        with dest.open("wb") as fh:
-            while chunk := await upload.read(1024 * 1024):
-                written += len(chunk)
-                if written > MAX_MEDIA_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File exceeds {MAX_MEDIA_MB} MB limit.",
-                    )
-                fh.write(chunk)
-    except HTTPException:
-        dest.unlink(missing_ok=True)
-        raise
-
-
-def _serialize_recipe(recipe: Recipe) -> dict[str, Any]:
     data = recipe.model_dump(mode="json")
-    meta = _load_meta(recipe.recipeId)
-    media_path = _media_file_for(recipe)
-    has_media = media_path is not None
-    lang_code = meta.get("language")
-    data["hasAudio"] = has_media
-    data["audioUrl"] = f"/api/audio/{recipe.recipeId}" if has_media else None
-    data["mediaType"] = _media_type_for(media_path)
-    data["youtubeUrl"] = meta.get("youtubeUrl")
-    data["sourceTitle"] = meta.get("sourceTitle")
-    data["language"] = lang_code
-    data["languageLabel"] = SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None
-    data["notRecipe"] = bool(meta.get("notRecipe", False))
+
+    audio_url: Optional[str] = None
+    has_audio = False
+    media_type: Optional[str] = None
+    ext = Path(recipe.audioKey).suffix.lower() if recipe.audioKey else ""
+
+    if include_playback_url and recipe.audioKey and ext in AWS_MEDIA_FORMATS:
+        bucket = os.environ.get("BUCKET_NAME", "")
+        if bucket:
+            s3 = _get_s3()
+            try:
+                s3.head_object(Bucket=bucket, Key=recipe.audioKey)
+                audio_url = s3.generate_presigned_url(
+                    "get_object",
+                    Params={"Bucket": bucket, "Key": recipe.audioKey},
+                    ExpiresIn=_playback_ttl(),
+                )
+                has_audio = True
+                media_type = "video" if ext == ".mp4" else "audio"
+            except ClientError:
+                has_audio = False
+
+    data["hasAudio"] = has_audio
+    data["audioUrl"] = audio_url
+    data["mediaType"] = media_type
+    data["youtubeUrl"] = None
+    data["sourceTitle"] = None
+    data["notRecipe"] = bool(item.get("notRecipe", False))
     return data
 
 
-def _log_event(recipe_id: str, stage: str, **fields: Any) -> None:
-    """Structured operational log without raw transcript text (privacy-safe)."""
-    payload = {"recipeId": recipe_id, "stage": stage, **fields}
-    logger.info(json.dumps(payload, ensure_ascii=False))
+def _resolve_upload_extension(body: dict[str, Any]) -> str:
+    filename = str(body.get("filename") or "").strip()
+    extension = str(body.get("extension") or "").strip()
+    if filename:
+        ext = Path(filename).suffix.lower()
+    elif extension:
+        ext = "." + extension.lstrip(".").lower()
+    else:
+        ext = ".m4a"
+    allowed = _allowed_aws_extensions()
+    if ext not in allowed:
+        allowed_list = ", ".join(sorted(e.lstrip(".").upper() for e in allowed))
+        raise ValueError(
+            f"Unsupported audio format '{ext or 'unknown'}'. Allowed: {allowed_list}."
+        )
+    return ext
 
 
-def _run_pipeline_sync(
+def _invoke_agent_async(recipe_id: str, audio_key: str, lang_choice: str) -> None:
+    agent_fn = os.environ.get("AGENT_FUNCTION_NAME", "").strip()
+    if not agent_fn:
+        raise RuntimeError("AGENT_FUNCTION_NAME is not configured.")
+    payload = {
+        "source": "andaaz-se.api",
+        "recipeId": recipe_id,
+        "audioKey": audio_key,
+        "language": lang_choice,
+    }
+    _get_lambda().invoke(
+        FunctionName=agent_fn,
+        InvocationType="Event",
+        Payload=json.dumps(payload).encode("utf-8"),
+    )
+
+
+def _start_transcribe_job(
     recipe_id: str,
+    bucket: str,
     audio_key: str,
-    media_path: Optional[Path],
-    transcribe_data: Optional[dict[str, Any]],
-    youtube_url: Optional[str] = None,
-    language: str = "auto",
+    media_format: str,
+    lang_choice: str,
 ) -> None:
-    t0 = time.monotonic()
-    _log_event(recipe_id, "started", hasYoutube=bool(youtube_url), language=language)
-    try:
-        if youtube_url:
-            _save_recipe(
-                Recipe(
-                    recipeId=recipe_id,
-                    status="UPLOADING",
-                    title="Downloading YouTube audio...",
-                    audioKey=audio_key,
-                )
-            )
-            media_path, source_title, canonical_url = download_youtube_audio(
-                youtube_url, AUDIO_DIR, recipe_id
-            )
-            audio_key = f"uploads/{media_path.name}"
-            _update_meta(recipe_id, {"youtubeUrl": canonical_url, "sourceTitle": source_title})
-
-        if transcribe_data is None:
-            if media_path is None:
-                raise ValueError("No audio/video file, YouTube link, or transcript provided.")
-            _save_recipe(
-                Recipe(
-                    recipeId=recipe_id,
-                    status="TRANSCRIBING",
-                    title="Transcribing audio...",
-                    audioKey=audio_key,
-                )
-            )
-            transcribe_data, resolved_lang = transcribe_audio_to_aws_json(
-                media_path, job_name=recipe_id, language=language
-            )
-            _update_meta(recipe_id, {"language": resolved_lang})
-
-        # Guard 1: Reject silent / music-only / near-empty clips before calling the LLM
-        full_text = _extract_transcript_text(transcribe_data)
-        if len(full_text.split()) < 5:
-            _save_not_recipe(
-                recipe_id,
-                audio_key,
-                "No spoken recipe instructions were detected in this clip. Please upload a recipe video.",
-                media_path=media_path,
-            )
-            return
-
-        visual_by_seg = {}
-        video_is_cooking: Optional[bool] = None
-        if (
-            media_path is not None
-            and PROVIDER == "ollama"
-            and has_video_stream(media_path)
-        ):
-            _save_recipe(
-                Recipe(
-                    recipeId=recipe_id,
-                    status="EXTRACTING",
-                    title="Analyzing video frames & gestures...",
-                    audioKey=audio_key,
-                )
-            )
-            visual_by_seg, video_is_cooking = analyze_video_segments(
-                transcribe_data, media_path, FRAMES_DIR, recipe_id
-            )
-
-        _save_recipe(
-            Recipe(
-                recipeId=recipe_id,
-                status="EXTRACTING",
-                title="Extracting & grounding recipe...",
-                audioKey=audio_key,
-            )
-        )
-
-        os.environ["MODEL_PROVIDER"] = PROVIDER
-        if PROVIDER == "ollama":
-            os.environ["OLLAMA_MODEL"] = MODEL_ID
-
-        result = extract_and_verify(
-            transcribe_data,
-            recipe_id=recipe_id,
-            audio_key=audio_key,
-            model_id=MODEL_ID,
-        )
-        verified_recipe: Recipe = result.recipe if hasattr(result, "recipe") else result
-
-        # Guard 2: Joint audio + video (VLM) recipe decision with clear mismatch reporting
-        err_lower = (verified_recipe.errorMessage or "").lower()
-        flagged_by_model = verified_recipe.status == "FAILED" and any(
-            kw in err_lower for kw in ("cooking", "recipe", "food", "not a")
-        )
-        audio_is_cooking = not flagged_by_model
-
-        if video_is_cooking is not None and audio_is_cooking != video_is_cooking:
-            _log_event(
-                recipe_id,
-                "rejected_mismatch",
-                audioIsCooking=audio_is_cooking,
-                videoIsCooking=video_is_cooking,
-            )
-            if audio_is_cooking and not video_is_cooking:
-                mismatch_msg = (
-                    "Audio/video mismatch: the audio mentions cooking, but the video frames "
-                    "do not appear to show a recipe. Please upload a matching recipe video."
-                )
-            else:
-                mismatch_msg = (
-                    "Audio/video mismatch: the video appears to show cooking, but the audio "
-                    "does not contain recipe instructions. Please upload a video with clear spoken recipe steps."
-                )
-            _save_not_recipe(recipe_id, audio_key, mismatch_msg, media_path=media_path)
-            return
-
-        if not audio_is_cooking and video_is_cooking is False:
-            _log_event(recipe_id, "rejected_not_recipe", audioIsCooking=False, videoIsCooking=False)
-            _save_not_recipe(
-                recipe_id,
-                audio_key,
-                "Neither the audio nor the video appears to be a recipe. Please upload a recipe video.",
-                media_path=media_path,
-            )
-            return
-
-        if not audio_is_cooking:
-            _log_event(recipe_id, "rejected_not_recipe", audioIsCooking=False, videoIsCooking=video_is_cooking)
-            _save_not_recipe(recipe_id, audio_key, NOT_RECIPE_MESSAGE, media_path=media_path)
-            return
-
-        if (
-            len(verified_recipe.ingredients) == 0
-            and len(verified_recipe.steps) == 0
-            and not verified_recipe.questions
-        ):
-            _save_failed_ephemeral(
-                recipe_id,
-                audio_key,
-                verified_recipe.title or "Extraction failed",
-                (
-                    "Detected speech, but could not verify ingredients or steps from the transcript. "
-                    "Try a clearer recording or a stronger local model."
-                ),
-                media_path=media_path,
-            )
-            return
-
-        verified_recipe = attach_visual_evidence(verified_recipe, visual_by_seg)
-
-        judge_flagged = 0
-        if ENABLE_SUPPORT_JUDGE and PROVIDER == "ollama" and (
-            any(i.state == "HEARD" for i in verified_recipe.ingredients)
-            or any(s.state == "HEARD" for s in verified_recipe.steps)
-        ):
-            _save_recipe(
-                Recipe(
-                    recipeId=recipe_id,
-                    status="EXTRACTING",
-                    title="Verifying quotes with support judge...",
-                    audioKey=audio_key,
-                )
-            )
-            verified_recipe, judge_flagged = run_support_judge(
-                verified_recipe, model_id=MODEL_ID
-            )
-
-        verified_recipe, removed_qs = filter_relevant_questions(
-            verified_recipe,
-            use_llm=(PROVIDER == "ollama"),
-            model_id=MODEL_ID,
-        )
-        if removed_qs:
-            verified_recipe.removedQuestions.extend(removed_qs)
-            _log_event(recipe_id, "questions_filtered", removedCount=len(removed_qs))
-
-        _EPHEMERAL_RESULTS.pop(recipe_id, None)
-        _update_meta(recipe_id, {"notRecipe": False})
-        _save_recipe(verified_recipe)
-        _log_event(
-            recipe_id,
-            "completed",
-            status=verified_recipe.status,
-            ingredients=len(verified_recipe.ingredients),
-            steps=len(verified_recipe.steps),
-            questions=len(verified_recipe.questions),
-            judgeFlagged=judge_flagged,
-            elapsedSec=round(time.monotonic() - t0, 2),
-        )
-    except Exception as exc:
-        _log_event(
-            recipe_id,
-            "failed",
-            errorType=type(exc).__name__,
-            elapsedSec=round(time.monotonic() - t0, 2),
-        )
-        _save_failed_ephemeral(
-            recipe_id,
-            audio_key,
-            "Processing failed",
-            str(exc),
-            media_path=media_path,
-        )
-
-
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    return {
-        "status": "ok",
-        "provider": PROVIDER,
-        "model": MODEL_ID,
-        "sttProvider": "sarvam",
-        "visionModel": os.environ.get("OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL)
-        if PROVIDER == "ollama"
-        else None,
-        "translationProvider": "sarvam" if os.environ.get("SARVAM_API_KEY", "").strip() else PROVIDER,
-        "languages": list(SUPPORTED_LANGUAGES.keys()),
+    transcribe = _get_transcribe()
+    prefix = os.environ.get("TRANSCRIBE_JOB_PREFIX", JOB_PREFIX)
+    job_name = f"{prefix}{recipe_id}"
+    common_args: dict[str, Any] = {
+        "TranscriptionJobName": job_name,
+        "Media": {"MediaFileUri": f"s3://{bucket}/{audio_key}"},
+        "MediaFormat": media_format,
+        "OutputBucketName": bucket,
+        "OutputKey": f"transcripts/{recipe_id}.json",
     }
 
+    if lang_choice in LANG_TO_TRANSCRIBE:
+        transcribe.start_transcription_job(
+            **common_args,
+            LanguageCode=LANG_TO_TRANSCRIBE[lang_choice],
+        )
+        return
 
-def _recipe_thumbnail(recipe: Recipe) -> Optional[str]:
-    for ing in recipe.ingredients:
-        if ing.visualEvidence and ing.visualEvidence.frameUrl:
-            return ing.visualEvidence.frameUrl
-    for step in recipe.steps:
-        if step.visualEvidence and step.visualEvidence.frameUrl:
-            return step.visualEvidence.frameUrl
-    return None
+    raw_langs = os.environ.get("LANGUAGES", DEFAULT_LANGUAGES)
+    lang_options = [c.strip() for c in raw_langs.split(",") if c.strip()] or ["en-IN", "hi-IN"]
+    if len(lang_options) == 1:
+        transcribe.start_transcription_job(**common_args, LanguageCode=lang_options[0])
+        return
 
-
-@app.get("/api/recipes")
-def list_recipes(
-    q: Optional[str] = None,
-    language: Optional[str] = None,
-    status: Optional[str] = None,
-    curated_only: bool = False,
-) -> list[dict[str, Any]]:
-    files = sorted(
-        (p for p in RECIPES_DIR.glob("*.json") if not p.name.endswith(".meta.json")),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    query = (q or "").strip().lower()
-    lang_filter = (language or "").strip().lower()
-    status_filter = (status or "").strip().upper()
-    out = []
-    for p in files[:60]:
-        try:
-            r = Recipe.model_validate(json.loads(p.read_text(encoding="utf-8")))
-            meta = _load_meta(r.recipeId)
-            not_recipe = bool(meta.get("notRecipe", False))
-            if curated_only and (not_recipe or r.status not in {"READY", "NEEDS_ANSWERS"}):
-                continue
-
-            lang_code = meta.get("language")
-            if lang_filter and lang_filter != "all" and lang_code != lang_filter:
-                continue
-            if status_filter and status_filter != "ALL" and r.status != status_filter:
-                continue
-
-            label = (
-                r.title
-                if r.title != "Untitled Recipe"
-                else (meta.get("sourceTitle") or r.title)
-            )
-            if query:
-                haystack = " ".join(
-                    [
-                        label,
-                        meta.get("sourceTitle") or "",
-                        *(i.name for i in r.ingredients),
-                        *(i.heardAs for i in r.ingredients),
-                        *(s.text for s in r.steps),
-                        *(s.quote for s in r.steps),
-                    ]
-                ).lower()
-                if query not in haystack:
-                    continue
-
-            out.append(
-                {
-                    "recipeId": r.recipeId,
-                    "title": label,
-                    "status": r.status,
-                    "questionCount": sum(1 for q_item in r.questions if not q_item.answer),
-                    "ingredientCount": len(r.ingredients),
-                    "stepCount": len(r.steps),
-                    "previewIngredients": [i.name for i in r.ingredients[:4]],
-                    "thumbnailUrl": _recipe_thumbnail(r),
-                    "language": lang_code,
-                    "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
-                    "notRecipe": not_recipe,
-                }
-            )
-        except Exception:
-            continue
-    return out
+    try:
+        transcribe.start_transcription_job(
+            **common_args,
+            IdentifyMultipleLanguages=True,
+            LanguageOptions=lang_options,
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code", "") != "BadRequestException":
+            raise
+        transcribe.start_transcription_job(
+            **common_args,
+            IdentifyLanguage=True,
+            LanguageOptions=lang_options,
+        )
 
 
-@app.post("/api/recipes")
-async def create_recipe(
-    background_tasks: BackgroundTasks,
-    media: Optional[UploadFile] = File(default=None),
-    transcript: Optional[UploadFile] = File(default=None),
-    youtube_url: Optional[str] = Form(default=None),
-    language: str = Form(default="auto"),
-) -> dict[str, Any]:
-    lang_clean = (language or "auto").strip().lower()
+def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    lang_clean = str(body.get("language") or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
-        raise HTTPException(
-            status_code=400,
-            detail="Only English (en) and Hindi (hi) are supported.",
+        return _error_response(
+            event,
+            400,
+            "Only English (en), Hindi (hi), or auto are supported.",
         )
 
-    yt_clean = (youtube_url or "").strip() or None
-    if not yt_clean and media is None and transcript is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Paste a YouTube link or upload an audio/video clip (or optional Transcribe JSON).",
-        )
+    try:
+        ext = _resolve_upload_extension(body)
+    except ValueError as exc:
+        return _error_response(event, 400, str(exc))
 
-    if yt_clean and not extract_youtube_id(yt_clean):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid YouTube link. Paste a valid youtube.com/watch?v=... or youtu.be/... URL.",
-        )
-
-    recipe_id = uuid.uuid4().hex[:10]
-    media_path: Optional[Path] = None
-    audio_key = f"uploads/{recipe_id}"
-    transcribe_data: Optional[dict[str, Any]] = None
-
-    if yt_clean:
-        audio_key = f"uploads/{recipe_id}.mp4"
-        _update_meta(recipe_id, {"youtubeUrl": yt_clean})
-    elif media is not None and media.filename:
-        ext = Path(media.filename).suffix.lower()
-        if ext not in ALLOWED_MEDIA_EXTENSIONS:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Unsupported format '{ext or 'unknown'}'. "
-                    "Use M4A, MP3, WAV, OGG, WebM, FLAC, AMR, MP4, or MOV."
-                ),
+    max_bytes = _max_upload_bytes()
+    size_bytes = body.get("sizeBytes")
+    if size_bytes is not None:
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, (int, float)):
+            return _error_response(event, 400, "Invalid sizeBytes value.")
+        if size_bytes <= 0:
+            return _error_response(event, 400, "Audio file cannot be empty.")
+        if size_bytes > max_bytes:
+            return _error_response(
+                event, 413, f"File exceeds {_max_upload_mb()} MB upload limit."
             )
-        saved_name = f"{recipe_id}{ext}"
-        media_path = AUDIO_DIR / saved_name
-        await _save_upload_chunked(media, media_path)
-        duration = get_audio_duration(media_path)
-        if duration is not None and duration > MAX_DURATION_SEC:
-            media_path.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Clip is {int(duration // 60)}m {int(duration % 60)}s long. "
-                    f"Please upload a video or audio clip up to {int(MAX_DURATION_SEC // 60)} minutes."
-                ),
-            )
-        audio_key = f"uploads/{saved_name}"
 
-    if transcript is not None and transcript.filename and not yt_clean:
-        try:
-            raw_bytes = await transcript.read()
-            transcribe_data = json.loads(raw_bytes.decode("utf-8"))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid Transcribe JSON: {exc}")
-
-    if lang_clean in SUPPORTED_LANGUAGES:
-        _update_meta(recipe_id, {"language": lang_clean})
-
-    if yt_clean:
-        init_status = "UPLOADING"
-        init_title = "Downloading YouTube audio..."
-    elif transcribe_data is None:
-        init_status = "TRANSCRIBING"
-        init_title = "Transcribing audio..."
-    else:
-        init_status = "EXTRACTING"
-        init_title = "Extracting & grounding recipe..."
+    recipe_id = uuid.uuid4().hex
+    audio_key = f"uploads/{recipe_id}{ext}"
+    bucket = os.environ.get("BUCKET_NAME", "")
+    table = _get_table()
 
     initial = Recipe(
         recipeId=recipe_id,
-        status=init_status,
-        title=init_title,
+        status="UPLOADING",
+        title="Uploading audio...",
         audioKey=audio_key,
+        language=lang_clean if lang_clean in SUPPORTED_LANGUAGES else None,
+        languageLabel=SUPPORTED_LANGUAGES.get(lang_clean) if lang_clean in SUPPORTED_LANGUAGES else None,
     )
-    _save_recipe(initial)
-    background_tasks.add_task(
-        _run_pipeline_sync,
-        recipe_id,
-        audio_key,
-        media_path,
-        transcribe_data,
-        yt_clean,
-        lang_clean,
+    now = int(time.time())
+    ddb_item = initial.to_dynamodb_item()
+    ddb_item["notRecipe"] = False
+    ddb_item["createdAt"] = now
+    ddb_item["updatedAt"] = now
+    table.put_item(Item=ddb_item)
+
+    presigned = _get_s3().generate_presigned_post(
+        Bucket=bucket,
+        Key=audio_key,
+        Conditions=[["content-length-range", 1, max_bytes]],
+        ExpiresIn=_upload_ttl(),
     )
-    return _serialize_recipe(initial)
+
+    _log_event(recipe_id, "created", ext=ext, language=lang_clean)
+    return _json_response(
+        event,
+        201,
+        {
+            "recipeId": recipe_id,
+            "status": "UPLOADING",
+            "title": "Uploading audio...",
+            "audioKey": audio_key,
+            "uploadUrl": presigned["url"],
+            "uploadFields": presigned["fields"],
+            "maxUploadBytes": max_bytes,
+            "allowedExtensions": sorted(_allowed_aws_extensions()),
+        },
+    )
 
 
-@app.post("/api/transcribe")
-async def transcribe_voice_clip(
-    audio: UploadFile = File(...),
-    language: str = Form(default="auto"),
-    mode: str = Form(default="transcribe"),
+def _handle_process_recipe(
+    event: dict[str, Any], recipe_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
-    """Transcribes a short voice search query or spoken answer via Sarvam AI (Hindi/English)."""
-    lang_clean = (language or "auto").strip().lower()
-    if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
-        raise HTTPException(
-            status_code=400,
-            detail="Only English (en) and Hindi (hi) are supported.",
-        )
+    if not _RECIPE_ID_RE.fullmatch(recipe_id):
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
 
-    suffix = Path(audio.filename or "voice.webm").suffix.lower() or ".webm"
-    tmp_path: Optional[Path] = None
+    table = _get_table()
+    item = table.get_item(Key={"recipeId": recipe_id}).get("Item")
+    if not item:
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+
+    current_status = str(item.get("status") or "")
+    if current_status in {"TRANSCRIBING", "EXTRACTING", "NEEDS_ANSWERS", "READY"}:
+        return _json_response(event, 200, _serialize_aws_recipe(item, include_playback_url=False))
+
+    audio_key = str(item.get("audioKey") or "")
+    ext = Path(audio_key).suffix.lower()
+    if ext not in _allowed_aws_extensions():
+        return _error_response(event, 400, "Recipe has an unsupported audio key format.")
+
+    bucket = os.environ.get("BUCKET_NAME", "")
+    s3 = _get_s3()
     try:
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            while chunk := await audio.read(1024 * 1024):
-                tmp.write(chunk)
-
-        text, resolved_lang = transcribe_voice_clip_sarvam(
-            tmp_path, language=lang_clean, mode=mode
+        head = s3.head_object(Bucket=bucket, Key=audio_key)
+    except ClientError:
+        return _error_response(
+            event, 400, "Uploaded audio not found in S3. Please upload the file first."
         )
-        return {
+
+    content_length = int(head.get("ContentLength") or 0)
+    max_bytes = _max_upload_bytes()
+    if content_length <= 0:
+        try:
+            s3.delete_object(Bucket=bucket, Key=audio_key)
+        except ClientError:
+            pass
+        return _error_response(event, 400, "Uploaded audio file is empty.")
+
+    if content_length > max_bytes:
+        try:
+            s3.delete_object(Bucket=bucket, Key=audio_key)
+        except ClientError:
+            pass
+        limit_msg = f"File exceeds {_max_upload_mb()} MB upload limit."
+        failed = Recipe(
+            recipeId=recipe_id,
+            status="FAILED",
+            title="Upload too large",
+            audioKey=audio_key,
+            errorMessage=limit_msg,
+        )
+        ddb_failed = failed.to_dynamodb_item()
+        ddb_failed["updatedAt"] = int(time.time())
+        table.put_item(Item=ddb_failed)
+        return _error_response(event, 413, limit_msg)
+
+    lang_choice = str(body.get("language") or item.get("language") or "auto").strip().lower()
+    if lang_choice not in ALLOWED_LANGUAGE_CHOICES:
+        return _error_response(
+            event,
+            400,
+            "Only English (en), Hindi (hi), or auto are supported.",
+        )
+
+    use_aws_transcribe = os.environ.get("TRANSCRIPTION_MODE", "").strip().lower() == "transcribe"
+    now = int(time.time())
+    update_expr = "SET #st = :st, #ti = :ti, updatedAt = :ts"
+    expr_names = {"#st": "status", "#ti": "title"}
+    expr_vals: dict[str, Any] = {
+        ":st": "TRANSCRIBING",
+        ":ti": "Transcribing audio...",
+        ":ts": now,
+    }
+    if lang_choice in SUPPORTED_LANGUAGES:
+        update_expr += ", #lg = :lg, languageLabel = :ll"
+        expr_names["#lg"] = "language"
+        expr_vals[":lg"] = lang_choice
+        expr_vals[":ll"] = SUPPORTED_LANGUAGES[lang_choice]
+
+    # Persist TRANSCRIBING before async invocation so fast completions are never overwritten
+    table.update_item(
+        Key={"recipeId": recipe_id},
+        UpdateExpression=update_expr,
+        ExpressionAttributeNames=expr_names,
+        ExpressionAttributeValues=expr_vals,
+    )
+
+    if use_aws_transcribe:
+        try:
+            _start_transcribe_job(
+                recipe_id=recipe_id,
+                bucket=bucket,
+                audio_key=audio_key,
+                media_format=AWS_MEDIA_FORMATS[ext],
+                lang_choice=lang_choice,
+            )
+        except ClientError as exc:
+            err_code = exc.response.get("Error", {}).get("Code", "")
+            if err_code != "ConflictException":
+                _log_event(recipe_id, "transcribe_start_failed", errorCode=err_code)
+                return _error_response(event, 502, "Could not start transcription job.")
+        _log_event(recipe_id, "transcribe_started", sizeBytes=content_length, language=lang_choice)
+    else:
+        try:
+            _invoke_agent_async(recipe_id, audio_key, lang_choice)
+        except Exception as exc:
+            _log_event(recipe_id, "agent_invoke_failed", errorType=type(exc).__name__)
+            failed = Recipe(
+                recipeId=recipe_id,
+                status="FAILED",
+                title="Processing failed",
+                audioKey=audio_key,
+                errorMessage="Could not start audio processing job.",
+            )
+            ddb_failed = failed.to_dynamodb_item()
+            ddb_failed["updatedAt"] = int(time.time())
+            table.put_item(Item=ddb_failed)
+            return _error_response(event, 502, "Could not start audio processing job.")
+        _log_event(recipe_id, "agent_invoked", sizeBytes=content_length, language=lang_choice)
+
+    item["status"] = "TRANSCRIBING"
+    item["title"] = expr_vals[":ti"]
+    if lang_choice in SUPPORTED_LANGUAGES:
+        item["language"] = lang_choice
+        item["languageLabel"] = SUPPORTED_LANGUAGES[lang_choice]
+
+    return _json_response(event, 202, _serialize_aws_recipe(item, include_playback_url=False))
+
+
+def _handle_get_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
+    if not _RECIPE_ID_RE.fullmatch(recipe_id):
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+
+    item = _get_table().get_item(Key={"recipeId": recipe_id}).get("Item")
+    if not item:
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+
+    return _json_response(event, 200, _serialize_aws_recipe(item, include_playback_url=True))
+
+
+def _handle_submit_answer(
+    event: dict[str, Any], recipe_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    if not _RECIPE_ID_RE.fullmatch(recipe_id):
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+
+    try:
+        payload = AnswerSubmission.model_validate(body)
+    except ValidationError as exc:
+        return _error_response(event, 400, f"Invalid answer payload: {exc.errors()[0]['msg']}")
+
+    table = _get_table()
+    item = table.get_item(Key={"recipeId": recipe_id}).get("Item")
+    if not item:
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+
+    recipe = Recipe.from_dynamodb_item(item)
+    try:
+        updated = apply_family_answer(recipe, payload.questionId, payload.answer)
+    except KeyError as exc:
+        return _error_response(event, 404, str(exc))
+    except ValueError as exc:
+        return _error_response(event, 400, str(exc))
+
+    lang_code = updated.language or item.get("language")
+    if lang_code:
+        updated.language = lang_code
+        updated.languageLabel = SUPPORTED_LANGUAGES.get(lang_code)
+    updated.curatedRecipe = _build_curated_recipe(updated)
+
+    ddb_item = updated.to_dynamodb_item()
+    if lang_code:
+        ddb_item["language"] = lang_code
+        if updated.languageLabel:
+            ddb_item["languageLabel"] = updated.languageLabel
+    ddb_item["notRecipe"] = bool(item.get("notRecipe", False))
+    if item.get("createdAt") is not None:
+        ddb_item["createdAt"] = item["createdAt"]
+    ddb_item["updatedAt"] = int(time.time())
+    table.put_item(Item=ddb_item)
+
+    _log_event(recipe_id, "answer_saved", status=updated.status)
+    return _json_response(event, 200, _serialize_aws_recipe(ddb_item, include_playback_url=True))
+
+
+def _handle_delete_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
+    if not _RECIPE_ID_RE.fullmatch(recipe_id):
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+
+    table = _get_table()
+    item = table.get_item(Key={"recipeId": recipe_id}).get("Item")
+    if not item:
+        return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
+
+    bucket = os.environ.get("BUCKET_NAME", "")
+    if bucket:
+        s3 = _get_s3()
+        keys_to_delete = {f"transcripts/{recipe_id}.json"}
+        audio_key = str(item.get("audioKey") or "")
+        if audio_key.startswith(f"uploads/{recipe_id}"):
+            keys_to_delete.add(audio_key)
+        for key in keys_to_delete:
+            try:
+                s3.delete_object(Bucket=bucket, Key=key)
+            except ClientError:
+                pass
+
+    table.delete_item(Key={"recipeId": recipe_id})
+    _log_event(recipe_id, "deleted")
+    return _json_response(event, 200, {"deleted": True, "recipeId": recipe_id})
+
+
+def _handle_transcribe_voice(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    lang_clean = str(body.get("language") or "auto").strip().lower()
+    if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
+        return _error_response(
+            event,
+            400,
+            "Only English (en), Hindi (hi), or auto are supported.",
+        )
+
+    mode = str(body.get("mode") or "transcribe").strip().lower()
+    if mode not in {"transcribe", "translate", "verbatim", "translit", "codemix"}:
+        mode = "transcribe"
+
+    raw_b64 = str(body.get("audioBase64") or "").strip()
+    if not raw_b64:
+        return _error_response(event, 400, "Missing audioBase64 payload.")
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+
+    try:
+        audio_bytes = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return _error_response(event, 400, "Invalid base64 audio payload.")
+
+    if not audio_bytes:
+        return _error_response(event, 400, "Voice clip is empty.")
+    if len(audio_bytes) > _MAX_VOICE_CLIP_BYTES:
+        return _error_response(event, 413, "Voice clip exceeds 2 MB limit.")
+
+    filename = str(body.get("filename") or "voice.webm").strip() or "voice.webm"
+    ext = Path(filename).suffix.lower() or ".webm"
+    if ext not in AWS_MEDIA_FORMATS:
+        return _error_response(event, 400, f"Unsupported voice clip format '{ext}'.")
+
+    try:
+        provider = resolve_stt_provider()
+        if provider == "sarvam":
+            text, resolved_lang = transcribe_short_sarvam(
+                audio_bytes, f"voice{ext}", language=lang_clean, mode=mode
+            )
+            translated = mode == "translate"
+        else:
+            groq_data, resolved_lang = transcribe_bytes_with_groq(
+                audio_bytes,
+                f"voice{ext}",
+                lang_choice=lang_clean,
+                include_word_timestamps=False,
+            )
+            text = str(groq_data.get("text") or "").strip()
+            translated = False
+    except RuntimeError as exc:
+        return _error_response(event, 502, str(exc))
+
+    _log_event("voice", "voice_transcribed", provider=provider, language=resolved_lang or lang_clean)
+    return _json_response(
+        event,
+        200,
+        {
             "text": text,
             "language": resolved_lang,
-            "languageLabel": SUPPORTED_LANGUAGES.get(resolved_lang),
-            "provider": "sarvam",
-            "translated": mode == "translate",
-        }
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            "languageLabel": SUPPORTED_LANGUAGES.get(resolved_lang) if resolved_lang else None,
+            "provider": provider,
+            "translated": translated,
+        },
+    )
 
 
-_SARVAM_LANG_MAP = {
-    "en": "en-IN",
-    "hi": "hi-IN",
-}
-
-
-def _translate_with_sarvam(text: str, target_lang: str, api_key: str) -> Optional[str]:
-    import httpx
-
-    target_code = _SARVAM_LANG_MAP.get(target_lang)
-    if not target_code:
-        return None
-    # Sarvam mayura:v1 supports up to 1000 chars per request
-    snippet = text[:1000]
-    timeout = httpx.Timeout(connect=30.0, read=45.0, write=30.0, pool=30.0)
-    transport = httpx.HTTPTransport(local_address="0.0.0.0", retries=2)
-    with httpx.Client(timeout=timeout, transport=transport) as client:
-        resp = client.post(
-            "https://api.sarvam.ai/translate",
-            headers={
-                "api-subscription-key": api_key,
-                "Content-Type": "application/json",
-            },
-            json={
-                "input": snippet,
-                "source_language_code": "auto",
-                "target_language_code": target_code,
-                "model": os.environ.get("SARVAM_TRANSLATE_MODEL", "mayura:v1"),
-                "mode": "colloquial",
-                "enable_preprocessing": True,
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    translated = str(data.get("translated_text") or "").strip()
-    return translated or None
-
-
-@app.post("/api/translate")
-def translate_text(payload: TranslateRequest) -> dict[str, Any]:
-    """Translates text into English, Hindi, or Telugu using Sarvam AI (preferred) or local Ollama."""
-    text = (payload.text or "").strip()
-    lang = (payload.targetLang or "en").strip().lower()
+def _handle_translate(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    text = str(body.get("text") or "").strip()
+    lang = str(body.get("targetLang") or "en").strip().lower()
+    force = bool(body.get("force", False))
     if not text or lang not in SUPPORTED_LANGUAGES:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide text and a supported targetLang (en or hi).",
+        return _error_response(
+            event,
+            400,
+            "Provide text and a supported targetLang (en or hi).",
         )
-    # Skip translation only when target is English, text is pure ASCII, and force is not requested
-    if lang == "en" and text.isascii() and not payload.force:
-        return {"text": text, "language": "en", "provider": "passthrough"}
+    if len(text) > _MAX_TRANSLATE_CHARS:
+        return _error_response(
+            event,
+            400,
+            f"Text exceeds {_MAX_TRANSLATE_CHARS} character translation limit.",
+        )
+    if lang == "en" and text.isascii() and not force:
+        return _json_response(event, 200, {"text": text, "language": "en", "provider": "passthrough"})
 
-    cache_key = (lang, text)
-    if cache_key in _TRANSLATION_CACHE:
-        return {"text": _TRANSLATION_CACHE[cache_key], "language": lang, "provider": "cache"}
-
-    sarvam_key = os.environ.get("SARVAM_API_KEY", "").strip()
-    if sarvam_key:
+    # 1) Prefer Sarvam Mayura when SARVAM_API_KEY is available
+    if os.environ.get("SARVAM_API_KEY", "").strip():
         try:
-            translated = _translate_with_sarvam(text, lang, sarvam_key)
-            if translated:
-                _TRANSLATION_CACHE[cache_key] = translated
-                return {"text": translated, "language": lang, "provider": "sarvam"}
+            sarvam_translated = translate_with_sarvam(text, lang)
+            if sarvam_translated:
+                return _json_response(
+                    event,
+                    200,
+                    {"text": sarvam_translated, "language": lang, "provider": "sarvam"},
+                )
         except Exception as exc:
-            logger.warning("Sarvam translation failed (%s); falling back to local model", type(exc).__name__)
+            logger.warning("Sarvam translation failed (%s); falling back to Bedrock", type(exc).__name__)
 
-    if PROVIDER != "ollama":
-        return {"text": text, "language": lang, "provider": "fallback"}
-
-    import httpx
-    import ollama
-
+    # 2) Bedrock Nova 2 Lite fallback
     lang_name = SUPPORTED_LANGUAGES[lang]
     if lang == "en":
         system_prompt = (
             "The user ONLY speaks Hindi or English (including mixed Hinglish). "
             "Translate the following spoken cooking answer into concise, clear English (e.g. '2 tbsp', '10 minutes', 'a pinch'). "
-            "Do not interpret words as any other language. Return ONLY the English text, nothing else."
+            "Return ONLY the English text, nothing else."
         )
     else:
         system_prompt = (
@@ -878,95 +738,118 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
             "Keep any quoted original phrase inside quotes as-is. Return ONLY the translated question, nothing else."
         )
 
-    host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-    timeout = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
-    client = ollama.Client(host=host, timeout=timeout)
+    model_id = os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
     try:
-        resp = client.chat(
-            model=MODEL_ID,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": text},
-            ],
-            options={"temperature": 0.0, "num_predict": 200},
-            keep_alive="10m",
+        resp = _get_bedrock().converse(
+            modelId=model_id,
+            system=[{"text": system_prompt}],
+            messages=[{"role": "user", "content": [{"text": text}]}],
+            inferenceConfig={"temperature": 0.0, "maxTokens": 200},
         )
-        msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
-        translated = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")).strip()
-        if not translated:
-            return {"text": text, "language": lang, "provider": "fallback"}
-        _TRANSLATION_CACHE[cache_key] = translated
-        return {"text": translated, "language": lang, "provider": "ollama"}
+        blocks = resp.get("output", {}).get("message", {}).get("content", [])
+        translated = "\n".join(
+            b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
+        ).strip()
+        return _json_response(
+            event,
+            200,
+            {"text": translated or text, "language": lang, "provider": "bedrock"},
+        )
     except Exception as exc:
-        logger.warning("Translation failed (%s)", type(exc).__name__)
-        raise HTTPException(status_code=500, detail=f"Could not translate to {lang_name}.")
+        logger.warning("Bedrock translation failed (%s)", type(exc).__name__)
+        return _error_response(event, 502, f"Could not translate to {lang_name}.")
 
 
-@app.get("/api/recipes/{recipe_id}")
-def get_recipe(recipe_id: str) -> dict[str, Any]:
-    if recipe_id in _EPHEMERAL_RESULTS:
-        return _EPHEMERAL_RESULTS[recipe_id]
-    return _serialize_recipe(_load_recipe(recipe_id))
-
-
-@app.delete("/api/recipes/{recipe_id}")
-def delete_recipe(recipe_id: str) -> dict[str, Any]:
-    """Privacy delete: removes recipe JSON, metadata, media file, and extracted frames."""
-    safe_id = Path(recipe_id).name
-    if safe_id != recipe_id:
-        raise HTTPException(status_code=400, detail="Invalid recipe ID.")
-    existed = (
-        _recipe_path(safe_id).is_file()
-        or _meta_path(safe_id).is_file()
-        or safe_id in _EPHEMERAL_RESULTS
-    )
-    if not existed:
-        raise HTTPException(status_code=404, detail=f"Recipe '{recipe_id}' not found.")
-    _EPHEMERAL_RESULTS.pop(safe_id, None)
-    _delete_recipe_artifacts(safe_id)
-    _log_event(safe_id, "deleted")
-    return {"deleted": True, "recipeId": safe_id}
-
-
-@app.post("/api/recipes/{recipe_id}/answers")
-def submit_answer(recipe_id: str, payload: AnswerSubmission) -> dict[str, Any]:
-    recipe = _load_recipe(recipe_id)
+def _handle_health(event: dict[str, Any]) -> dict[str, Any]:
+    raw_langs = os.environ.get("LANGUAGES", DEFAULT_LANGUAGES)
     try:
-        updated = apply_family_answer(recipe, payload.questionId, payload.answer)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    _save_recipe(updated)
-    return _serialize_recipe(updated)
-
-
-@app.get("/api/audio/{recipe_id}")
-def get_media(recipe_id: str) -> FileResponse:
-    recipe = _load_recipe(recipe_id)
-    path = _media_file_for(recipe)
-    if path is None:
-        raise HTTPException(status_code=404, detail="No media file attached to this recipe.")
-    ext = path.suffix.lower()
-    media_type = (
-        MEDIA_MIME_OVERRIDES.get(ext)
-        or mimetypes.guess_type(str(path))[0]
-        or "application/octet-stream"
+        stt_provider = resolve_stt_provider()
+    except RuntimeError:
+        stt_provider = os.environ.get("STT_PROVIDER", "unconfigured")
+    return _json_response(
+        event,
+        200,
+        {
+            "status": "ok",
+            "mode": "aws",
+            "provider": "bedrock",
+            "model": os.environ.get("MODEL_ID", DEFAULT_MODEL_ID),
+            "sttProvider": stt_provider,
+            "translationProvider": "sarvam" if os.environ.get("SARVAM_API_KEY", "").strip() else "bedrock",
+            "languages": [c.strip() for c in raw_langs.split(",") if c.strip()],
+        },
     )
-    return FileResponse(path, media_type=media_type)
 
 
-@app.get("/api/frames/{recipe_id}/{frame_name}")
-def get_frame(recipe_id: str, frame_name: str) -> FileResponse:
-    safe_recipe = Path(recipe_id).name
-    safe_frame = Path(frame_name).name
-    if safe_recipe != recipe_id or safe_frame != frame_name or not safe_frame.endswith(".jpg"):
-        raise HTTPException(status_code=400, detail="Invalid frame path.")
-    path = FRAMES_DIR / safe_recipe / safe_frame
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="Frame not found.")
-    return FileResponse(path, media_type="image/jpeg")
+def _extract_http_route(event: dict[str, Any]) -> tuple[str, str]:
+    req_ctx = event.get("requestContext") or {}
+    http_info = req_ctx.get("http") or {}
+    method = str(http_info.get("method") or event.get("httpMethod") or "GET").upper()
+    raw_path = str(http_info.get("path") or event.get("rawPath") or event.get("path") or "/")
+
+    stage = str(req_ctx.get("stage") or "")
+    if stage and stage != "$default" and raw_path.startswith(f"/{stage}/"):
+        raw_path = raw_path[len(stage) + 1 :]
+    if len(raw_path) > 1:
+        raw_path = raw_path.rstrip("/")
+    return method, raw_path
 
 
-if FRONTEND_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
+def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
+    """AWS API Gateway HTTP API v2 handler for Andaaz Se Mode A."""
+    method, path = _extract_http_route(event)
+
+    if method == "OPTIONS":
+        return {"statusCode": 204, "headers": _cors_headers(event), "body": ""}
+
+    if method == "GET" and path == "/health":
+        return _handle_health(event)
+
+    if method == "POST" and path == "/transcribe":
+        try:
+            body = _parse_json_body(event)
+        except Exception:
+            return _error_response(event, 400, "Invalid JSON request body.")
+        return _handle_transcribe_voice(event, body)
+
+    if method == "POST" and path == "/translate":
+        try:
+            body = _parse_json_body(event)
+        except Exception:
+            return _error_response(event, 400, "Invalid JSON request body.")
+        return _handle_translate(event, body)
+
+    if method == "POST" and path == "/recipes":
+        try:
+            body = _parse_json_body(event)
+        except Exception:
+            return _error_response(event, 400, "Invalid JSON request body.")
+        return _handle_create_recipe(event, body)
+
+    m_process = re.fullmatch(r"/recipes/([^/]+)/process", path)
+    if method == "POST" and m_process:
+        try:
+            body = _parse_json_body(event)
+        except Exception:
+            return _error_response(event, 400, "Invalid JSON request body.")
+        return _handle_process_recipe(event, m_process.group(1), body)
+
+    m_answers = re.fullmatch(r"/recipes/([^/]+)/answers", path)
+    if method == "POST" and m_answers:
+        try:
+            body = _parse_json_body(event)
+        except Exception:
+            return _error_response(event, 400, "Invalid JSON request body.")
+        return _handle_submit_answer(event, m_answers.group(1), body)
+
+    m_get = re.fullmatch(r"/recipes/([^/]+)", path)
+    if method == "GET" and m_get:
+        return _handle_get_recipe(event, m_get.group(1))
+    if method == "DELETE" and m_get:
+        return _handle_delete_recipe(event, m_get.group(1))
+
+    return _error_response(event, 404, "Not found.")
+
+
+if not _IS_AWS_MODE:
+    from api.local_app import app  # noqa: F401
