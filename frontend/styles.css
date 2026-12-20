@@ -303,6 +303,21 @@ video {
 .error-box { background: var(--danger-bg); color: var(--danger-ink); border-color: #fecaca; }
 
 .questions-card { border-left: 4px solid #d97706; }
+.blocked-card { border-left: 4px solid #dc2626; margin-top: 16px; }
+.blocked-card h3 { color: var(--danger-ink); }
+.blocked-reason { font-size: 0.84rem; color: var(--danger-ink); margin-top: 4px; }
+.inline-question {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 9px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+.inline-q-text {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #78350f;
+}
 .questions-header {
   display: flex;
   justify-content: space-between;
@@ -563,6 +578,107 @@ video {
   gap: 10px;
   margin-bottom: 12px;
   flex-wrap: wrap;
+}
+.detail-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.btn-danger-ghost {
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  font-size: 0.86rem;
+  padding: 8px 13px;
+}
+.btn-danger-ghost:hover:not(:disabled) { background: #fecaca; }
+
+.section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.section-head h3 { margin: 0; }
+.scale-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.scale-btn {
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--muted);
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.scale-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.scale-note {
+  margin: 0 0 8px;
+  font-size: 0.78rem;
+}
+
+.cooking-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(31, 27, 22, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.cooking-sheet {
+  background: var(--surface);
+  border-radius: 18px;
+  padding: 24px;
+  max-width: 600px;
+  width: 100%;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.cooking-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.cooking-step-text {
+  margin: 0;
+  font-size: 1.45rem;
+  line-height: 1.35;
+}
+.cooking-quote {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+.cooking-audio-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.cooking-nav {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+}
+.btn-recording {
+  background: #dc2626 !important;
+  color: #fff !important;
 }
 
 .toast {

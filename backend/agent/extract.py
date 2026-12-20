@@ -6,7 +6,7 @@ import os
 import re
 from typing import Any, Callable, Optional
 
-from agent.schema import DraftRecipe, FollowUpQuestion, Recipe
+from agent.schema import BlockedItem, DraftRecipe, FollowUpQuestion, Recipe
 from agent.verify import (
     RejectedItem,
     TranscriptSegment,
@@ -314,12 +314,27 @@ def _sort_steps_preserving_targets(recipe: Recipe) -> None:
             q.targetIndex = old_to_new[q.targetIndex]
 
 
+def _to_blocked_item(rejected: RejectedItem) -> BlockedItem:
+    raw = rejected.raw_item or {}
+    label = str(raw.get("name") or raw.get("text") or "Unnamed item").strip()
+    quote = raw.get("heardAs") or raw.get("quote")
+    seg_id = raw.get("segmentId")
+    return BlockedItem(
+        itemType="ingredient" if rejected.item_type == "ingredient" else "step",
+        name=label,
+        reason=rejected.reason,
+        quote=str(quote).strip() if quote else None,
+        segmentId=seg_id if isinstance(seg_id, int) else None,
+    )
+
+
 def _append_unverified_questions(
     recipe: Recipe,
     rejected_items: list[RejectedItem],
     existing_q_keys: set[str],
 ) -> None:
     for still_bad in rejected_items:
+        recipe.blocked.append(_to_blocked_item(still_bad))
         label = (
             still_bad.raw_item.get("name")
             or still_bad.raw_item.get("text")

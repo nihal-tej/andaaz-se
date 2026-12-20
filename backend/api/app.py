@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import os
 import shutil
@@ -14,11 +15,14 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadF
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from pydantic import BaseModel
+
 from agent.extract import (
     DEFAULT_MODEL_ID,
     DEFAULT_OLLAMA_MODEL,
     extract_and_verify,
 )
+from agent.judge import run_support_judge
 from agent.schema import AnswerSubmission, Recipe
 from agent.verify import apply_family_answer
 from api.transcribe_local import (
@@ -48,9 +52,14 @@ AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 RECIPES_DIR.mkdir(parents=True, exist_ok=True)
 FRAMES_DIR.mkdir(parents=True, exist_ok=True)
 
-MAX_MEDIA_MB = int(os.environ.get("MAX_UPLOAD_MB", "25"))
+MAX_MEDIA_MB = int(os.environ.get("MAX_UPLOAD_MB", "10"))
 MAX_MEDIA_BYTES = MAX_MEDIA_MB * 1024 * 1024
 MEDIA_RETENTION_DAYS = int(os.environ.get("MEDIA_RETENTION_DAYS", "7"))
+ENABLE_SUPPORT_JUDGE = os.environ.get("ENABLE_SUPPORT_JUDGE", "true").lower() in {
+    "1", "true", "yes", "on"
+}
+
+logger = logging.getLogger("andaaz_se")
 
 NOT_RECIPE_MESSAGE = (
     "This does not appear to be a recipe video or audio. Please upload a recipe video."
@@ -58,7 +67,7 @@ NOT_RECIPE_MESSAGE = (
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp"}
 ALLOWED_MEDIA_EXTENSIONS = {
-    ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".webm",
+    ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".webm", ".amr",
     ".mp4", ".mov", ".m4v", ".mkv", ".aac",
 }
 MEDIA_MIME_OVERRIDES = {
@@ -73,6 +82,7 @@ MEDIA_MIME_OVERRIDES = {
     ".wav": "audio/wav",
     ".flac": "audio/flac",
     ".ogg": "audio/ogg",
+    ".amr": "audio/amr",
     ".aac": "audio/aac",
 }
 
@@ -88,6 +98,13 @@ app = FastAPI(title="Andaaz Se Local API")
 # Holds transient non-recipe / failure results so active polling can show the message
 # without persisting invalid items into local_data/.
 _EPHEMERAL_RESULTS: dict[str, dict[str, Any]] = {}
+_TRANSLATION_CACHE: dict[tuple[str, str], str] = {}
+
+
+class TranslateRequest(BaseModel):
+    text: str
+    targetLang: str = "en"
+    force: bool = False
 
 
 def _prune_expired_media(retention_days: int = MEDIA_RETENTION_DAYS) -> int:
@@ -288,6 +305,12 @@ def _serialize_recipe(recipe: Recipe) -> dict[str, Any]:
     return data
 
 
+def _log_event(recipe_id: str, stage: str, **fields: Any) -> None:
+    """Structured operational log without raw transcript text (privacy-safe)."""
+    payload = {"recipeId": recipe_id, "stage": stage, **fields}
+    logger.info(json.dumps(payload, ensure_ascii=False))
+
+
 def _run_pipeline_sync(
     recipe_id: str,
     audio_key: str,
@@ -296,6 +319,8 @@ def _run_pipeline_sync(
     youtube_url: Optional[str] = None,
     language: str = "auto",
 ) -> None:
+    t0 = time.monotonic()
+    _log_event(recipe_id, "started", hasYoutube=bool(youtube_url), language=language)
     try:
         if youtube_url:
             _save_recipe(
@@ -406,10 +431,43 @@ def _run_pipeline_sync(
 
         verified_recipe = attach_visual_evidence(verified_recipe, visual_by_seg)
 
+        judge_flagged = 0
+        if ENABLE_SUPPORT_JUDGE and PROVIDER == "ollama" and (
+            any(i.state == "HEARD" for i in verified_recipe.ingredients)
+            or any(s.state == "HEARD" for s in verified_recipe.steps)
+        ):
+            _save_recipe(
+                Recipe(
+                    recipeId=recipe_id,
+                    status="EXTRACTING",
+                    title="Verifying quotes with support judge...",
+                    audioKey=audio_key,
+                )
+            )
+            verified_recipe, judge_flagged = run_support_judge(
+                verified_recipe, model_id=MODEL_ID
+            )
+
         _EPHEMERAL_RESULTS.pop(recipe_id, None)
         _update_meta(recipe_id, {"notRecipe": False})
         _save_recipe(verified_recipe)
+        _log_event(
+            recipe_id,
+            "completed",
+            status=verified_recipe.status,
+            ingredients=len(verified_recipe.ingredients),
+            steps=len(verified_recipe.steps),
+            questions=len(verified_recipe.questions),
+            judgeFlagged=judge_flagged,
+            elapsedSec=round(time.monotonic() - t0, 2),
+        )
     except Exception as exc:
+        _log_event(
+            recipe_id,
+            "failed",
+            errorType=type(exc).__name__,
+            elapsedSec=round(time.monotonic() - t0, 2),
+        )
         _save_failed_ephemeral(
             recipe_id,
             audio_key,
@@ -554,7 +612,7 @@ async def create_recipe(
                 status_code=400,
                 detail=(
                     f"Unsupported format '{ext or 'unknown'}'. "
-                    "Use M4A, MP3, WAV, FLAC, OGG, WebM, MP4, or MOV."
+                    "Use M4A, MP3, WAV, OGG, WebM, FLAC, AMR, MP4, or MOV."
                 ),
             )
         saved_name = f"{recipe_id}{ext}"
@@ -649,11 +707,92 @@ async def transcribe_voice_clip(
             tmp_path.unlink(missing_ok=True)
 
 
+@app.post("/api/translate")
+def translate_text(payload: TranslateRequest) -> dict[str, Any]:
+    """Translates text into English, Hindi, or Telugu using local Ollama."""
+    text = (payload.text or "").strip()
+    lang = (payload.targetLang or "en").strip().lower()
+    if not text or lang not in SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide text and a supported targetLang (en, hi, or te).",
+        )
+    # Skip LLM only when target is English, text is pure ASCII, and force is not requested
+    if lang == "en" and text.isascii() and not payload.force:
+        return {"text": text, "language": "en"}
+
+    cache_key = (lang, text)
+    if cache_key in _TRANSLATION_CACHE:
+        return {"text": _TRANSLATION_CACHE[cache_key], "language": lang}
+
+    if PROVIDER != "ollama":
+        return {"text": text, "language": lang}
+
+    import httpx
+    import ollama
+
+    lang_name = SUPPORTED_LANGUAGES[lang]
+    if lang == "en":
+        system_prompt = (
+            "Translate the following spoken cooking answer (which may be in Hindi, Telugu, Hinglish, "
+            "Tenglish, or English) into concise, clear English (e.g. '2 tbsp', '10 minutes', 'a pinch'). "
+            "Return ONLY the English text, nothing else."
+        )
+    else:
+        script_hint = "Devanagari script" if lang == "hi" else "Telugu script"
+        system_prompt = (
+            f"Translate the following cooking question into natural, friendly {lang_name} ({script_hint}). "
+            "Keep any quoted original phrase inside quotes as-is. Return ONLY the translated question, nothing else."
+        )
+
+    host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    timeout = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+    client = ollama.Client(host=host, timeout=timeout)
+    try:
+        resp = client.chat(
+            model=MODEL_ID,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": text},
+            ],
+            options={"temperature": 0.0, "num_predict": 200},
+            keep_alive="10m",
+        )
+        msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
+        translated = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")).strip()
+        if not translated:
+            return {"text": text, "language": lang}
+        _TRANSLATION_CACHE[cache_key] = translated
+        return {"text": translated, "language": lang}
+    except Exception as exc:
+        logger.warning("Translation failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail=f"Could not translate to {lang_name}.")
+
+
 @app.get("/api/recipes/{recipe_id}")
 def get_recipe(recipe_id: str) -> dict[str, Any]:
     if recipe_id in _EPHEMERAL_RESULTS:
         return _EPHEMERAL_RESULTS[recipe_id]
     return _serialize_recipe(_load_recipe(recipe_id))
+
+
+@app.delete("/api/recipes/{recipe_id}")
+def delete_recipe(recipe_id: str) -> dict[str, Any]:
+    """Privacy delete: removes recipe JSON, metadata, media file, and extracted frames."""
+    safe_id = Path(recipe_id).name
+    if safe_id != recipe_id:
+        raise HTTPException(status_code=400, detail="Invalid recipe ID.")
+    existed = (
+        _recipe_path(safe_id).is_file()
+        or _meta_path(safe_id).is_file()
+        or safe_id in _EPHEMERAL_RESULTS
+    )
+    if not existed:
+        raise HTTPException(status_code=404, detail=f"Recipe '{recipe_id}' not found.")
+    _EPHEMERAL_RESULTS.pop(safe_id, None)
+    _delete_recipe_artifacts(safe_id)
+    _log_event(safe_id, "deleted")
+    return {"deleted": True, "recipeId": safe_id}
 
 
 @app.post("/api/recipes/{recipe_id}/answers")

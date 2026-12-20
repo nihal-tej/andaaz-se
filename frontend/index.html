@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Andaaz Se — Curated Family Recipes</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b84a27'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-family='sans-serif' font-weight='bold' fill='white'%3EA%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -109,13 +110,13 @@
 
         <form id="upload-form">
           <label class="file-box primary-file-box">
-            <span class="file-label">Audio or Video Clip (up to 5 min, max 25 MB)</span>
+            <span class="file-label">Audio or Video Clip (up to 6 min, max 10 MB)</span>
             <input
               type="file"
               id="media-input"
-              accept="audio/*,video/*,.m4a,.mp3,.wav,.flac,.ogg,.webm,.mp4,.mov,.m4v,.mkv"
+              accept="audio/*,video/*,.m4a,.mp3,.wav,.ogg,.webm,.flac,.amr,.mp4,.mov,.m4v,.mkv"
             />
-            <small id="media-name">Supports M4A, MP3, WAV, FLAC, OGG, WebM, MP4, MOV</small>
+            <small id="media-name">Supports M4A, MP3, WAV, OGG, WebM, FLAC, AMR, MP4, MOV</small>
           </label>
 
           <details class="optional-json">
@@ -129,6 +130,14 @@
 
           <div class="actions">
             <button type="submit" id="submit-btn" class="btn btn-primary">Extract Recipe</button>
+            <button type="button" id="record-recipe-btn" class="btn btn-ghost btn-with-icon" onclick="toggleRecipeRecording(this)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" y1="19" x2="12" y2="22"/>
+              </svg>
+              <span id="record-recipe-label">Record Audio</span>
+            </button>
           </div>
         </form>
 
@@ -145,7 +154,11 @@
     <section id="recipe-section" class="hidden">
       <div class="detail-nav">
         <button type="button" class="btn btn-ghost" onclick="backFromDetail()">&larr; Back to Recipes</button>
-        <button type="button" class="btn btn-ghost" onclick="switchPage('add')">+ Add Another Recipe</button>
+        <div class="detail-actions">
+          <button type="button" id="cooking-mode-btn" class="btn btn-primary hidden" onclick="openCookingMode()">Cooking Mode</button>
+          <button type="button" class="btn btn-ghost" onclick="switchPage('add')">+ Add Another Recipe</button>
+          <button type="button" id="delete-recipe-btn" class="btn btn-danger-ghost" onclick="deleteCurrentRecipe()">Delete</button>
+        </div>
       </div>
 
       <div id="audio-bar" class="card audio-bar hidden">
@@ -201,7 +214,17 @@
 
       <div id="recipe-columns" class="two-col">
         <section class="card">
-          <h3>Ingredients</h3>
+          <div class="section-head">
+            <h3>Ingredients</h3>
+            <div class="scale-control" aria-label="Scale HEARD quantities">
+              <span class="muted">Scale:</span>
+              <button type="button" class="scale-btn" data-scale="0.5" onclick="setScale(0.5)">0.5&times;</button>
+              <button type="button" class="scale-btn active" data-scale="1" onclick="setScale(1)">1&times;</button>
+              <button type="button" class="scale-btn" data-scale="2" onclick="setScale(2)">2&times;</button>
+              <button type="button" class="scale-btn" data-scale="3" onclick="setScale(3)">3&times;</button>
+            </div>
+          </div>
+          <p class="muted scale-note hidden" id="scale-note">Only verified HEARD quantities are scaled; unclear amounts stay unchanged.</p>
           <ul id="ingredients-list" class="item-list"></ul>
         </section>
 
@@ -210,7 +233,35 @@
           <ol id="steps-list" class="step-list"></ol>
         </section>
       </div>
+
+      <section id="blocked-card" class="card blocked-card hidden">
+        <h3>Blocked Items</h3>
+        <p class="muted">Items the grounding checker rejected because they could not be verified in the audio.</p>
+        <ul id="blocked-list" class="item-list"></ul>
+      </section>
     </section>
+
+    <!-- ==================== COOKING MODE OVERLAY ==================== -->
+    <div id="cooking-modal" class="cooking-modal hidden" role="dialog" aria-modal="true" aria-label="Cooking Mode">
+      <div class="cooking-sheet">
+        <div class="cooking-top">
+          <span id="cooking-progress" class="pill pill-muted">Step 1 of 1</span>
+          <button type="button" class="btn btn-ghost" onclick="closeCookingMode()">Exit</button>
+        </div>
+        <h2 id="cooking-step-text" class="cooking-step-text"></h2>
+        <div id="cooking-cue" class="cue-tag hidden"></div>
+        <blockquote id="cooking-quote" class="cooking-quote"></blockquote>
+        <div id="cooking-visual" class="hidden"></div>
+        <div class="cooking-audio-actions">
+          <button type="button" class="btn-play" id="cooking-play-btn">&#9654; Play clip</button>
+          <button type="button" class="btn btn-ghost" id="cooking-speak-btn">Listen</button>
+        </div>
+        <div class="cooking-nav">
+          <button type="button" class="btn btn-ghost" id="cooking-prev-btn" onclick="stepCookingMode(-1)">&larr; Previous</button>
+          <button type="button" class="btn btn-primary" id="cooking-next-btn" onclick="stepCookingMode(1)">Next &rarr;</button>
+        </div>
+      </div>
+    </div>
   </main>
 
   <div id="toast" class="toast hidden"></div>

@@ -691,6 +691,77 @@ def has_low_confidence(
     return avg_conf < avg_threshold or min_conf < min_word_threshold
 
 
+def _ingredient_named_in_quote(name: str, heard_as: str) -> bool:
+    """
+    Deterministic check that an English-only ingredient name is actually mentioned
+    in an English-only quote (catching invented ingredients like 'ginger' in 'Boil the water').
+    Cross-lingual Hindi/Telugu quotes pass through to the semantic support judge so valid
+    translations (e.g. 'milk' <- 'do cup doodh') are never falsely rejected.
+    """
+    norm_name = normalize_text(name)
+    norm_quote = normalize_text(heard_as)
+    if not norm_name or not norm_quote:
+        return False
+    # Allow cross-lingual quotes (non-ASCII Indic script or Hinglish/Tenglish tokens)
+    if not heard_as.isascii() or not name.isascii():
+        return True
+    name_words = [w for w in norm_name.split() if len(w) >= 3]
+    quote_words = [w for w in norm_quote.split() if w]
+    if not name_words:
+        return True
+    # Direct substring or fuzzy token match
+    for nw in name_words:
+        if nw in norm_quote:
+            return True
+        for qw in quote_words:
+            if len(qw) >= 3 and difflib.SequenceMatcher(None, nw, qw).ratio() >= 0.72:
+                return True
+    # Known bilingual kitchen aliases so 'doodh' supports 'milk', 'gajar' supports 'carrots', etc.
+    _bilingual_aliases = {
+        "milk": ("doodh", "dudh", "paalu"),
+        "carrot": ("gajar",), "carrots": ("gajar",),
+        "oil": ("tel", "nune", "noone"),
+        "ghee": ("neyyi",),
+        "salt": ("namak", "uppu"),
+        "sugar": ("cheeni", "chini", "chakkera"),
+        "water": ("paani", "pani", "neellu"),
+        "turmeric": ("haldi", "pasupu"),
+        "chilli": ("mirch", "mirchi", "karam", "kaaram"),
+        "chili": ("mirch", "mirchi", "karam", "kaaram"),
+        "cumin": ("jeera", "jeelakarra"),
+        "cardamom": ("elaichi", "yelakulu"),
+        "ginger": ("adrak", "allam"),
+        "garlic": ("lahsun", "lehsun", "vellulli"),
+        "onion": ("pyaaz", "pyaz", "ullipaya"),
+        "onions": ("pyaaz", "pyaz", "ullipaya"),
+        "tomato": ("tamatar", "tamata"),
+        "tomatoes": ("tamatar", "tamata"),
+        "rice": ("chawal", "biyyam"),
+        "flour": ("atta", "aata", "maida", "besan", "pindi"),
+        "curd": ("dahi", "perugu"), "yogurt": ("dahi", "perugu"),
+        "coriander": ("dhaniya", "kothimeera"),
+        "mustard": ("rai", "aavalu"),
+        "potato": ("aloo", "bangaladumpa"),
+    }
+    quote_word_set = set(quote_words)
+    for nw in name_words:
+        if any(alias in quote_word_set for alias in _bilingual_aliases.get(nw, ())):
+            return True
+    # If the quote contains any non-English common filler words, defer to the support judge
+    _indic_latin_markers = {
+        "daalo", "dalo", "daal", "daalna", "mein", "aur", "par", "hai", "hain",
+        "thoda", "thodi", "ek", "do", "teen", "aadha", "swaad", "swad", "anusar",
+        "katori", "chammach", "chamach", "kadhai", "kadai", "pani", "paani",
+        "koncham", "konchem", "veyandi", "veyyandi", "vesukondi", "koddiga",
+        "taginantha", "taginanta", "rendu", "oka", "okati", "mukkalu", "koora",
+        "pappu", "uppu", "nune", "neyyi", "karam", "pasupu", "doodh", "gajar",
+        "namak", "haldi", "mirchi", "jeera", "adrak", "lahsun", "besan", "elaichi",
+    }
+    if quote_word_set & _indic_latin_markers:
+        return True
+    return False
+
+
 def _numbers_and_units_grounded(item_text: str, quote_text: str) -> tuple[bool, list[str]]:
     """
     Checks that every number and unit asserted in `item_text` is supported by `quote_text`
@@ -829,6 +900,17 @@ def verify_draft(
                     item_type="ingredient",
                     raw_item=item.model_dump(),
                     reason=f"quote '{item.heardAs}' not found in segment {seg.id}",
+                )
+            )
+            stats.rejected_items += 1
+            continue
+
+        if not _ingredient_named_in_quote(item.name, item.heardAs):
+            rejected.append(
+                RejectedItem(
+                    item_type="ingredient",
+                    raw_item=item.model_dump(),
+                    reason=f"ingredient '{item.name}' not named in quote '{item.heardAs}'",
                 )
             )
             stats.rejected_items += 1

@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-MAX_YT_DURATION_SEC = float(os.environ.get("MAX_DURATION_SEC", "300"))  # 5 min default
+MAX_YT_DURATION_SEC = float(os.environ.get("MAX_DURATION_SEC", "360"))  # 6 min default
 
 _YT_HOSTS = {
     "youtube.com",

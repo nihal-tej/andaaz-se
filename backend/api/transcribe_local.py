@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-MAX_DURATION_SEC = float(os.environ.get("MAX_DURATION_SEC", "300"))  # 5 minutes
+MAX_DURATION_SEC = float(os.environ.get("MAX_DURATION_SEC", "360"))  # 6 minutes
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "en": "English",

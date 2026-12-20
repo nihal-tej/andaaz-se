@@ -1,6 +1,15 @@
+const API_BASE = window.ANDAAZ_API_BASE || "";
+
 let currentPage = "discover";
 let lastListPage = "discover";
 let currentRecipeId = null;
+let currentRecipeData = null;
+let currentScale = 1;
+let cookingStepIdx = 0;
+let recipeRecorder = null;
+let recipeStream = null;
+let recipeRecordTimer = null;
+let recipeRecordStart = 0;
 let currentHasAudio = false;
 let currentMediaType = null;
 let currentYoutubeUrl = null;
@@ -93,10 +102,28 @@ const SPEECH_LANG_MAP = {
   te: "te-IN",
 };
 
+const _translationCache = new Map();
+
 function preferredQaLang() {
   const selected = el("qa-language-select")?.value || "auto";
   if (selected !== "auto") return selected;
   return currentRecipeLanguage || "en";
+}
+
+async function translateToLang(text, langCode, force = false) {
+  if (!text) return text;
+  if (!force && langCode === "en" && /^[\x00-\x7F]*$/.test(text)) return text;
+  const key = `${langCode}::${force ? "force" : "auto"}::${text}`;
+  if (_translationCache.has(key)) return _translationCache.get(key);
+  const res = await fetch(`${API_BASE}/api/translate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, targetLang: langCode, force }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.text) return text;
+  _translationCache.set(key, data.text);
+  return data.text;
 }
 
 function speakText(text, langCode = null) {
@@ -117,18 +144,36 @@ function speakText(text, langCode = null) {
   window.speechSynthesis.speak(utter);
 }
 
-window.speakQuestion = function (btn) {
-  speakText(btn.dataset.text || "");
+window.speakQuestion = async function (btn) {
+  const code = preferredQaLang();
+  const orig = btn.dataset.text || "";
+  let spoken = orig;
+  if (code !== "en") {
+    btn.disabled = true;
+    spoken = await translateToLang(orig, code);
+    btn.disabled = false;
+  }
+  // Only the spoken voice uses the selected language; question text stays in English
+  speakText(spoken, code);
 };
 
-window.readAllQuestions = function () {
+window.readAllQuestions = async function () {
   const buttons = Array.from(document.querySelectorAll("#questions-list .btn-speak-q"));
   if (!buttons.length) {
     showToast("All questions are already answered.");
     return;
   }
-  const combined = buttons.map((b, i) => `Question ${i + 1}: ${b.dataset.text}`).join(". ");
-  speakText(combined);
+  const code = preferredQaLang();
+  const readBtn = el("read-all-btn");
+  if (readBtn) readBtn.disabled = true;
+  const parts = [];
+  for (let i = 0; i < buttons.length; i++) {
+    const orig = buttons[i].dataset.text || "";
+    const spoken = code === "en" ? orig : await translateToLang(orig, code);
+    parts.push(spoken);
+  }
+  if (readBtn) readBtn.disabled = false;
+  speakText(parts.join(". "), code);
 };
 
 async function transcribeBlob(blob, language) {
@@ -136,7 +181,7 @@ async function transcribeBlob(blob, language) {
   const fd = new FormData();
   fd.append("audio", blob, `voice.${ext}`);
   fd.append("language", language || "auto");
-  const res = await fetch("/api/transcribe", { method: "POST", body: fd });
+  const res = await fetch(`${API_BASE}/api/transcribe`, { method: "POST", body: fd });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.detail || "Voice transcription failed.");
@@ -212,12 +257,20 @@ window.recordQuestionAnswer = function (btn) {
   const form = btn.closest("form");
   const input = form?.querySelector("input[name='answer']");
   if (!input) return;
-  // Use auto language detection so user can answer in same or another supported language (EN/HI/TE)
-  toggleVoiceRecording(btn, "auto", (text, result) => {
-    input.value = text;
-    input.focus();
-    const label = result.languageLabel ? ` (${result.languageLabel})` : "";
-    showToast(`Filled answer${label}. Review and tap Save.`);
+  // User can speak in any supported language (EN/HI/TE, including Hinglish/Tenglish);
+  // always translate the spoken answer into clean English before filling the input box.
+  toggleVoiceRecording(btn, "auto", async (text, result) => {
+    input.value = "Translating to English...";
+    input.disabled = true;
+    try {
+      const englishAnswer = await translateToLang(text, "en", true);
+      input.value = englishAnswer || text;
+      input.focus();
+      const label = result.languageLabel ? ` (from ${result.languageLabel})` : "";
+      showToast(`Filled answer in English${label}. Review and tap Save.`);
+    } finally {
+      input.disabled = false;
+    }
   });
 };
 
@@ -254,7 +307,7 @@ window.backFromDetail = backFromDetail;
 function renderVisualEvidence(ev, label) {
   if (!ev) return "";
   const thumb = ev.frameUrl
-    ? `<img class="frame-thumb" src="${escapeHtml(ev.frameUrl)}" alt="${escapeHtml(label)}"
+    ? `<img class="frame-thumb" src="${escapeHtml(`${API_BASE}${ev.frameUrl}`)}" alt="${escapeHtml(label)}"
             loading="lazy"
             data-start="${escapeHtml(ev.frameTime)}"
             data-label="${escapeHtml(label)}"
@@ -271,13 +324,15 @@ function renderVisualEvidence(ev, label) {
 }
 
 function jumpAudio(startStr, label) {
-  const sec = parseFloat(startStr) || 0;
+  const rawSec = parseFloat(startStr) || 0;
+  // Play from 0.5s before the item's timestamp so the listener catches the lead-in
+  const sec = Math.max(0, rawSec - 0.5);
   if (!currentHasAudio) {
-    showToast(`Timestamp is ${formatTime(startStr)} (${sec}s) — no media file attached.`);
+    showToast(`Timestamp is ${formatTime(startStr)} (${rawSec}s) — no media file attached.`);
     return;
   }
   const player = currentMediaType === "video" ? el("recipe-video") : el("recipe-audio");
-  el("audio-jump-label").textContent = `Playing from ${formatTime(startStr)} — ${label}`;
+  el("audio-jump-label").textContent = `Playing from ${formatTime(sec)} — ${label}`;
   if (currentMediaType === "video") {
     el("audio-bar").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -297,7 +352,7 @@ window.jumpAudio = jumpAudio;
 
 async function checkHealth() {
   try {
-    const res = await fetch("/api/health");
+    const res = await fetch(`${API_BASE}/api/health`);
     const data = await res.json();
     el("model-badge").textContent = `${data.provider} • ${data.model}`;
   } catch {
@@ -318,7 +373,7 @@ async function loadCuratedRecipes() {
   }
 
   try {
-    const res = await fetch(`/api/recipes?${params.toString()}`);
+    const res = await fetch(`${API_BASE}/api/recipes?${params.toString()}`);
     const items = await res.json();
     const grid = el("curated-grid");
     const empty = el("discover-empty");
@@ -371,7 +426,7 @@ async function loadCuratedRecipes() {
 
 async function loadHistory() {
   try {
-    const res = await fetch("/api/recipes");
+    const res = await fetch(`${API_BASE}/api/recipes`);
     const items = await res.json();
     const sec = el("history-section");
     const list = el("history-list");
@@ -408,7 +463,7 @@ window.selectRecipe = async function (recipeId, fromPage = "discover") {
 
 async function fetchAndRender(recipeId) {
   clearTimeout(pollTimer);
-  const res = await fetch(`/api/recipes/${recipeId}`);
+  const res = await fetch(`${API_BASE}/api/recipes/${recipeId}`);
   if (!res.ok) return;
   const recipe = await res.json();
   if (recipeId !== currentRecipeId) return;
@@ -421,9 +476,11 @@ async function fetchAndRender(recipeId) {
     setBanner("Transcribing audio locally with Whisper (EN / HI / TE)...");
     pollTimer = setTimeout(() => fetchAndRender(recipeId), 1500);
   } else if (recipe.status === "EXTRACTING") {
-    const msg =
-      recipe.title && recipe.title.toLowerCase().includes("video frames")
-        ? "Analyzing video keyframes & gestures..."
+    const lowerTitle = (recipe.title || "").toLowerCase();
+    const msg = lowerTitle.includes("video frames")
+      ? "Analyzing video keyframes & gestures..."
+      : lowerTitle.includes("support judge")
+        ? "Verifying quotes with support judge..."
         : "Extracting & verifying recipe...";
     setBanner(msg);
     pollTimer = setTimeout(() => fetchAndRender(recipeId), 1500);
@@ -436,9 +493,144 @@ async function fetchAndRender(recipeId) {
   }
 }
 
+function formatScaledQuantity(qty, factor, state) {
+  if (!qty) return null;
+  if (state !== "HEARD" || factor === 1) return qty;
+  return qty.replace(/(\d+(?:\.\d+)?)/, (numStr) => {
+    const val = parseFloat(numStr) * factor;
+    if (!Number.isFinite(val)) return numStr;
+    return Number.isInteger(val) ? String(val) : String(Math.round(val * 100) / 100);
+  });
+}
+
+window.setScale = function (factor) {
+  currentScale = factor;
+  document.querySelectorAll(".scale-btn").forEach((b) => {
+    b.classList.toggle("active", parseFloat(b.dataset.scale) === factor);
+  });
+  el("scale-note")?.classList.toggle("hidden", factor === 1);
+  if (currentRecipeData) renderRecipe(currentRecipeData);
+};
+
+window.deleteCurrentRecipe = async function () {
+  if (!currentRecipeId) return;
+  if (!window.confirm("Delete this recipe and its stored audio/frames permanently?")) return;
+  const res = await fetch(`${API_BASE}/api/recipes/${currentRecipeId}`, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    showToast(err.detail || "Could not delete recipe.");
+    return;
+  }
+  currentRecipeId = null;
+  currentRecipeData = null;
+  showToast("Recipe deleted.");
+  switchPage("discover");
+};
+
+function renderCookingStep() {
+  const steps = currentRecipeData?.steps || [];
+  if (!steps.length) return;
+  cookingStepIdx = Math.max(0, Math.min(cookingStepIdx, steps.length - 1));
+  const st = steps[cookingStepIdx];
+  el("cooking-progress").textContent = `Step ${cookingStepIdx + 1} of ${steps.length}`;
+  el("cooking-step-text").textContent = st.text;
+  el("cooking-quote").textContent = `“${st.quote}”`;
+  const cueEl = el("cooking-cue");
+  if (st.cue) {
+    cueEl.textContent = `Cue: ${st.cue}`;
+    cueEl.classList.remove("hidden");
+  } else {
+    cueEl.classList.add("hidden");
+  }
+  const visEl = el("cooking-visual");
+  const visHtml = renderVisualEvidence(st.visualEvidence, `Step ${cookingStepIdx + 1}`);
+  if (visHtml) {
+    visEl.innerHTML = visHtml;
+    visEl.classList.remove("hidden");
+  } else {
+    visEl.innerHTML = "";
+    visEl.classList.add("hidden");
+  }
+  el("cooking-play-btn").onclick = () => jumpAudio(st.start, `Step ${cookingStepIdx + 1}`);
+  el("cooking-speak-btn").onclick = () => speakText(st.text);
+  el("cooking-prev-btn").disabled = cookingStepIdx === 0;
+  el("cooking-next-btn").disabled = cookingStepIdx >= steps.length - 1;
+}
+
+window.openCookingMode = function () {
+  if (!(currentRecipeData?.steps || []).length) return;
+  cookingStepIdx = 0;
+  renderCookingStep();
+  el("cooking-modal").classList.remove("hidden");
+};
+
+window.closeCookingMode = function () {
+  el("cooking-modal").classList.add("hidden");
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+};
+
+window.stepCookingMode = function (delta) {
+  cookingStepIdx += delta;
+  renderCookingStep();
+};
+
+window.toggleRecipeRecording = async function (btn) {
+  const label = el("record-recipe-label");
+  if (recipeRecorder && recipeRecorder.state === "recording") {
+    recipeRecorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+    showToast("Microphone recording is not supported in this browser.");
+    return;
+  }
+  try {
+    recipeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    showToast("Microphone access denied.");
+    return;
+  }
+
+  const chunks = [];
+  const recorder = new MediaRecorder(recipeStream);
+  recipeRecorder = recorder;
+  recipeRecordStart = Date.now();
+  btn.classList.add("btn-recording");
+  label.textContent = "Stop (0:00)";
+  recipeRecordTimer = setInterval(() => {
+    const sec = Math.floor((Date.now() - recipeRecordStart) / 1000);
+    label.textContent = `Stop (${formatTime(sec)})`;
+    if (sec >= 360 && recorder.state === "recording") recorder.stop();
+  }, 500);
+
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+  recorder.onstop = () => {
+    clearInterval(recipeRecordTimer);
+    btn.classList.remove("btn-recording");
+    label.textContent = "Record Audio";
+    if (recipeStream) {
+      recipeStream.getTracks().forEach((t) => t.stop());
+      recipeStream = null;
+    }
+    recipeRecorder = null;
+    if (!chunks.length) return;
+    const ext = recorder.mimeType.includes("mp4") ? "mp4" : recorder.mimeType.includes("ogg") ? "ogg" : "webm";
+    const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+    const fd = new FormData();
+    fd.append("media", blob, `recording.${ext}`);
+    fd.append("language", el("language-select").value);
+    startJob(fd, "Uploading recorded recipe audio...");
+  };
+  recorder.start();
+};
+
 function renderRecipe(recipe) {
+  currentRecipeData = recipe;
   el("recipe-section").classList.remove("hidden");
   el("recipe-title").textContent = recipe.title;
+  el("cooking-mode-btn")?.classList.toggle("hidden", !(recipe.steps && recipe.steps.length));
 
   currentYoutubeUrl = recipe.youtubeUrl || null;
   currentRecipeLanguage = recipe.language || null;
@@ -467,7 +659,7 @@ function renderRecipe(recipe) {
 
   if (currentHasAudio && !recipe.notRecipe) {
     audioBar.classList.remove("hidden");
-    const targetSrc = recipe.audioUrl;
+    const targetSrc = `${API_BASE}${recipe.audioUrl}`;
 
     if (currentMediaType === "video") {
       audioBar.classList.add("is-video");
@@ -566,7 +758,7 @@ function renderRecipe(recipe) {
         return `
           <div class="question-item">
             <div class="question-row-top">
-              <div><strong>${escapeHtml(q.text)}</strong></div>
+              <div><strong class="question-text" data-orig="${escapeHtml(q.text)}">${escapeHtml(q.text)}</strong></div>
               <button type="button" class="btn btn-icon btn-speak-q"
                       data-text="${escapeHtml(q.text)}"
                       title="Listen to question"
@@ -574,7 +766,7 @@ function renderRecipe(recipe) {
                       onclick="speakQuestion(this)">${SPEAKER_ICON}</button>
             </div>
             <form class="question-form" data-qid="${escapeHtml(q.id)}" onsubmit="submitAnswer(event, this.dataset.qid)">
-              <input type="text" name="answer" placeholder="Type or speak cook's answer (EN / HI / TE)" required />
+              <input type="text" name="answer" maxlength="200" placeholder="Type or speak cook's answer (EN / HI / TE, max 200 chars)" required />
               <button type="button" class="btn btn-icon" title="Answer by voice" aria-label="Answer by voice" onclick="recordQuestionAnswer(this)">${MIC_ICON}</button>
               <button type="submit" class="btn btn-primary">Save</button>
             </form>
@@ -585,19 +777,46 @@ function renderRecipe(recipe) {
     qCard.classList.add("hidden");
   }
 
+  const openQuestionFor = (targetType, targetIndex) =>
+    (recipe.questions || []).find(
+      (q) => !q.answer && q.targetType === targetType && q.targetIndex === targetIndex
+    );
+
+  const renderInlineQuestion = (q) => {
+    if (!q) return "";
+    return `
+      <div class="inline-question">
+        <div class="question-row-top">
+          <span class="inline-q-text">${escapeHtml(q.text)}</span>
+          <button type="button" class="btn btn-icon btn-speak-q"
+                  data-text="${escapeHtml(q.text)}"
+                  title="Listen to question"
+                  aria-label="Listen to question"
+                  onclick="speakQuestion(this)">${SPEAKER_ICON}</button>
+        </div>
+        <form class="question-form" data-qid="${escapeHtml(q.id)}" onsubmit="submitAnswer(event, this.dataset.qid)">
+          <input type="text" name="answer" maxlength="200" placeholder="Type or speak answer (max 200 chars)" required />
+          <button type="button" class="btn btn-icon" title="Answer by voice" aria-label="Answer by voice" onclick="recordQuestionAnswer(this)">${MIC_ICON}</button>
+          <button type="submit" class="btn btn-primary">Save</button>
+        </form>
+      </div>`;
+  };
+
   const ingList = el("ingredients-list");
   ingList.innerHTML = (recipe.ingredients || []).length
     ? recipe.ingredients
-        .map(
-          (ing) => `
+        .map((ing, idx) => {
+          const shownQty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+          const inlineQ = renderInlineQuestion(openQuestionFor("ingredient", idx));
+          return `
         <li class="item-card">
           <div class="item-top">
             <div>
               <strong>${escapeHtml(ing.name)}</strong> —
               ${
-                ing.quantity
-                  ? `<span class="qty">${escapeHtml(ing.quantity)}</span>`
-                  : `<span class="qty-missing">amount not specified</span>`
+                shownQty
+                  ? `<span class="qty">${escapeHtml(shownQty)}</span>`
+                  : `<span class="qty-missing">[not said]</span>`
               }
             </div>
             <span class="pill pill-${escapeHtml(ing.state)}">${stateLabel(ing.state)}</span>
@@ -615,8 +834,9 @@ function renderRecipe(recipe) {
             </span>
           </div>
           ${renderVisualEvidence(ing.visualEvidence, ing.name)}
-        </li>`
-        )
+          ${inlineQ}
+        </li>`;
+        })
         .join("")
     : `<li class="muted">No ingredients extracted yet.</li>`;
 
@@ -644,10 +864,36 @@ function renderRecipe(recipe) {
             </span>
           </div>
           ${renderVisualEvidence(st.visualEvidence, `Step ${idx + 1}`)}
+          ${renderInlineQuestion(openQuestionFor("step", idx))}
         </li>`
         )
         .join("")
     : `<li class="muted">No steps extracted yet.</li>`;
+
+  const blockedCard = el("blocked-card");
+  const blockedList = el("blocked-list");
+  if (blockedCard && blockedList) {
+    const blocked = recipe.blocked || [];
+    if (blocked.length) {
+      blockedCard.classList.remove("hidden");
+      blockedList.innerHTML = blocked
+        .map(
+          (b) => `
+        <li class="item-card">
+          <div class="item-top">
+            <div><strong>${escapeHtml(b.name)}</strong></div>
+            <span class="pill pill-FAILED">${escapeHtml(b.itemType)}</span>
+          </div>
+          ${b.quote ? `<div class="quote"><span>Quote: &ldquo;${escapeHtml(b.quote)}&rdquo;</span></div>` : ""}
+          <div class="blocked-reason">Blocked: ${escapeHtml(b.reason)}</div>
+        </li>`
+        )
+        .join("");
+    } else {
+      blockedCard.classList.add("hidden");
+      blockedList.innerHTML = "";
+    }
+  }
 }
 
 window.submitAnswer = async function (event, questionId) {
@@ -656,7 +902,7 @@ window.submitAnswer = async function (event, questionId) {
   const answer = input.value.trim();
   if (!answer || !currentRecipeId) return;
 
-  const res = await fetch(`/api/recipes/${currentRecipeId}/answers`, {
+  const res = await fetch(`${API_BASE}/api/recipes/${currentRecipeId}/answers`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ questionId, answer }),
@@ -677,7 +923,7 @@ async function startJob(formData, initialMsg) {
   setBanner(initialMsg);
 
   try {
-    const res = await fetch("/api/recipes", { method: "POST", body: formData });
+    const res = await fetch(`${API_BASE}/api/recipes`, { method: "POST", body: formData });
     const data = await res.json();
     if (!res.ok) {
       setBanner("");
@@ -752,7 +998,7 @@ el("youtube-form").addEventListener("submit", (e) => {
 
 el("media-input").addEventListener("change", (e) => {
   el("media-name").textContent =
-    e.target.files[0]?.name || "Supports M4A, MP3, WAV, FLAC, OGG, WebM, MP4, MOV";
+    e.target.files[0]?.name || "Supports M4A, MP3, WAV, OGG, WebM, FLAC, AMR, MP4, MOV";
 });
 
 el("json-input").addEventListener("change", (e) => {

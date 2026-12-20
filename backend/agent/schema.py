@@ -314,13 +314,35 @@ class FollowUpQuestion(BaseModel):
         return _clean_optional_text(v)
 
 
+class BlockedItem(BaseModel):
+    """An extracted item rejected by the deterministic grounding checker."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    itemType: Literal["ingredient", "step"]
+    name: str
+    reason: str
+    quote: Optional[str] = None
+    segmentId: Optional[int] = None
+
+    @field_validator("name", "reason", mode="before")
+    @classmethod
+    def _strip_required(cls, v: Any) -> str:
+        return _clean_text(v)
+
+    @field_validator("quote", mode="before")
+    @classmethod
+    def _normalize_quote(cls, v: Any) -> Optional[str]:
+        return _clean_optional_text(v)
+
+
 class AnswerSubmission(BaseModel):
     """Payload contract for POST /recipes/{id}/answers."""
 
     model_config = ConfigDict(extra="ignore")
 
     questionId: str = Field(min_length=1)
-    answer: str = Field(min_length=1, max_length=500)
+    answer: str = Field(min_length=1, max_length=200)
 
     @field_validator("questionId", "answer", mode="before")
     @classmethod
@@ -338,6 +360,7 @@ class Recipe(BaseModel):
     ingredients: list[Ingredient] = Field(default_factory=list)
     steps: list[Step] = Field(default_factory=list)
     questions: list[FollowUpQuestion] = Field(default_factory=list)
+    blocked: list[BlockedItem] = Field(default_factory=list)
     errorMessage: Optional[str] = None
 
     @field_validator("recipeId", "audioKey", mode="before")
@@ -355,7 +378,7 @@ class Recipe(BaseModel):
     def _normalize_error(cls, v: Any) -> Optional[str]:
         return _clean_optional_text(v)
 
-    @field_validator("ingredients", "steps", "questions", mode="before")
+    @field_validator("ingredients", "steps", "questions", "blocked", mode="before")
     @classmethod
     def _normalize_lists(cls, v: Any) -> Any:
         return _coerce_list(v)

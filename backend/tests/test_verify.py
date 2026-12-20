@@ -726,3 +726,52 @@ def test_null_and_string_segment_id_do_not_crash_draft_validation():
     assert res.recipe.ingredients[0].name == "rice"
     assert len(res.rejected) == 2
     assert all("missing or null" in r.reason for r in res.rejected)
+
+
+def test_support_judge_flags_semantic_drift_and_unsure():
+    from agent.judge import run_support_judge
+
+    data = _make_transcribe([
+        {"id": 0, "start_time": "1.0", "end_time": "4.0", "transcript": "kakarakaya mukkalu veyandi"},
+        {"id": 1, "start_time": "5.0", "end_time": "8.0", "transcript": "Add 2 cups water"},
+    ])
+    draft = DraftRecipe(
+        title="Bitter Gourd Fry",
+        ingredients=[
+            DraftIngredient(name="water", quantity="2 cups", heardAs="2 cups water", segmentId=1),
+        ],
+        steps=[
+            DraftStep(text="Add dried fish pieces.", quote="kakarakaya mukkalu veyandi", segmentId=0),
+        ],
+    )
+    verified = verify_draft(draft, parse_transcribe_json(data), "judge-1", "uploads/j.mp4").recipe
+    assert verified.status == "READY"
+
+    def fake_judge(item_type: str, claim: str, quote: str) -> tuple[str, str]:
+        if item_type == "step" and "dried fish" in claim.lower():
+            return "no", "kakarakaya is bitter gourd"
+        return "yes", ""
+
+    judged, flagged = run_support_judge(verified, judge_fn=fake_judge)
+    assert flagged == 1
+    assert judged.status == "NEEDS_ANSWERS"
+    assert judged.ingredients[0].state == "HEARD"
+    assert judged.steps[0].state == "UNCLEAR"
+    assert any("dried fish" in q.text.lower() for q in judged.questions)
+
+
+def test_ingredient_not_named_in_english_quote_is_blocked():
+    data = _make_transcribe([
+        {"id": 0, "start_time": "1.0", "end_time": "4.0", "transcript": "Boil the water for 5 minutes"},
+    ])
+    draft = DraftRecipe(
+        title="Tea",
+        ingredients=[
+            DraftIngredient(name="ginger", quantity=None, heardAs="Boil the water", segmentId=0),
+            DraftIngredient(name="water", quantity=None, heardAs="Boil the water", segmentId=0),
+        ],
+    )
+    res = verify_draft(draft, parse_transcribe_json(data), "ing-quote", "uploads/iq.m4a")
+    assert [i.name for i in res.recipe.ingredients] == ["water"]
+    assert len(res.rejected) == 1
+    assert "not named in quote" in res.rejected[0].reason
