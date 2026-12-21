@@ -9,6 +9,10 @@ Parameters:
     Type: String
     Default: "global.amazon.nova-2-lite-v1:0"
     Description: Exact Amazon Bedrock model or inference profile ID available in ap-south-1.
+  VisionModelId:
+    Type: String
+    Default: ""
+    Description: Optional Amazon Bedrock vision/video model ID (defaults to ModelId when empty).
   Languages:
     Type: String
     Default: "en-IN,hi-IN,te-IN"
@@ -65,15 +69,6 @@ Parameters:
     MinValue: 30
     MaxValue: 600
     Description: Maximum allowed audio duration in seconds (default 6 minutes).
-  YtCookiesS3Key:
-    Type: String
-    Default: "config/yt_cookies.txt"
-    Description: Optional S3 key inside AudioBucket holding YouTube cookies.txt for AgentFunction.
-  YtProxy:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: Optional HTTP/SOCKS proxy URL for YouTube downloads in AgentFunction.
 
 Globals:
   Function:
@@ -115,6 +110,10 @@ Resources:
             ExpirationInDays: 7
           - Id: ExpireTranscriptsAfter7Days
             Prefix: transcripts/
+            Status: Enabled
+            ExpirationInDays: 7
+          - Id: ExpireFramesAfter7Days
+            Prefix: frames/
             Status: Enabled
             ExpirationInDays: 7
           - Id: AbortIncompleteUploadsAfter1Day
@@ -186,7 +185,7 @@ Resources:
       CodeUri: .
       Handler: agent.handler.lambda_handler
       MemorySize: 1024
-      Timeout: 180
+      Timeout: 240
       Layers:
         - !Ref StrandsLayerArn
       Environment:
@@ -197,6 +196,8 @@ Resources:
           TABLE_NAME: !Ref RecipesTable
           MODEL_PROVIDER: bedrock
           MODEL_ID: !Ref ModelId
+          VISION_MODEL_ID: !Ref VisionModelId
+          MAX_VIDEO_FRAMES: "8"
           SARVAM_API_KEY: !Ref SarvamApiKey
           SARVAM_STT_MODEL: !Ref SarvamSttModel
           GROQ_API_KEY: !Ref GroqApiKey
@@ -204,8 +205,6 @@ Resources:
           ENABLE_SUPPORT_JUDGE: "true"
           MAX_UPLOAD_MB: !Ref MaxUploadMb
           MAX_DURATION_SEC: !Ref MaxDurationSec
-          YT_COOKIES_S3_KEY: !Ref YtCookiesS3Key
-          YT_PROXY: !Ref YtProxy
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -228,11 +227,12 @@ Resources:
                 - s3:GetObject
                 - s3:PutObject
               Resource: !Sub "${AudioBucket.Arn}/transcripts/*"
-            - Sid: S3ConfigAccess
+            - Sid: S3FramesAgentAccess
               Effect: Allow
               Action:
                 - s3:GetObject
-              Resource: !Sub "${AudioBucket.Arn}/config/*"
+                - s3:DeleteObject
+              Resource: !Sub "${AudioBucket.Arn}/frames/*"
             - Sid: BedrockNovaInvoke
               Effect: Allow
               Action:
@@ -260,6 +260,7 @@ Resources:
           AGENT_FUNCTION_NAME: !Ref AgentFunction
           LANGUAGES: !Ref Languages
           MODEL_ID: !Ref ModelId
+          VISION_MODEL_ID: !Ref VisionModelId
           SARVAM_API_KEY: !Ref SarvamApiKey
           SARVAM_STT_MODEL: !Ref SarvamSttModel
           SARVAM_TRANSLATE_MODEL: !Ref SarvamTranslateModel
@@ -308,6 +309,13 @@ Resources:
               Action:
                 - s3:DeleteObject
               Resource: !Sub "${AudioBucket.Arn}/transcripts/*"
+            - Sid: S3FramesApiAccess
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource: !Sub "${AudioBucket.Arn}/frames/*"
             - Sid: InvokeAgentFunctionAsync
               Effect: Allow
               Action:
@@ -381,6 +389,18 @@ Resources:
             ApiId: !Ref AndaazHttpApi
             Path: /recipes/{id}
             Method: PATCH
+        DeleteFailedRecipes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes/failed
+            Method: DELETE
+        RetryRecipe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AndaazHttpApi
+            Path: /recipes/{id}/retry
+            Method: POST
         DeleteRecipe:
           Type: HttpApi
           Properties:

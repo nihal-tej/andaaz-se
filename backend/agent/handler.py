@@ -4,8 +4,6 @@ import json
 import logging
 import os
 import re
-import shutil
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -26,7 +24,11 @@ from agent.stt_api import (
     transcribe_bytes_with_groq,
     transcribe_long_sarvam,
 )
-from agent.youtube_media import download_youtube_media
+from agent.video_bedrock import (
+    VIDEO_EXT_TO_BEDROCK_FORMAT,
+    analyze_video_bedrock,
+    attach_visual_evidence,
+)
 
 logger = logging.getLogger("andaaz_se.agent")
 if not logger.handlers:
@@ -51,14 +53,6 @@ _RECIPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 NOT_RECIPE_MESSAGE = (
     "This does not appear to be a recipe audio or video. Please upload a cooking clip."
 )
-_MEDIA_CONTENT_TYPES = {
-    ".mp4": "video/mp4",
-    ".m4a": "audio/mp4",
-    ".webm": "audio/webm",
-    ".ogg": "audio/ogg",
-    ".mp3": "audio/mpeg",
-    ".wav": "audio/wav",
-}
 
 _S3_CLIENT = None
 _DDB_TABLE = None
@@ -240,6 +234,29 @@ def _load_aws_transcribe_json(
         return json.loads(raw), job_info
 
 
+def _delete_s3_keys(bucket: str, keys: list[str]) -> None:
+    if not bucket or not keys:
+        return
+    s3 = _get_s3()
+    for key in keys:
+        if not key:
+            continue
+        try:
+            s3.delete_object(Bucket=bucket, Key=key)
+        except Exception:
+            pass
+
+
+def _first_thumbnail_key(recipe: Recipe, fallback_keys: list[str]) -> Optional[str]:
+    for ing in recipe.ingredients:
+        if ing.visualEvidence and ing.visualEvidence.frameUrl:
+            return ing.visualEvidence.frameUrl
+    for step in recipe.steps:
+        if step.visualEvidence and step.visualEvidence.frameUrl:
+            return step.visualEvidence.frameUrl
+    return fallback_keys[0] if fallback_keys else None
+
+
 def _save_recipe_item(
     table: Any,
     recipe: Recipe,
@@ -249,8 +266,9 @@ def _save_recipe_item(
     created_at: Any = None,
     owner_username: Optional[str] = None,
     owner_name: Optional[str] = None,
-    youtube_url: Optional[str] = None,
-    source_title: Optional[str] = None,
+    thumbnail_key: Optional[str] = None,
+    frame_keys: Optional[list[str]] = None,
+    has_video: Optional[bool] = None,
     model_id: str = DEFAULT_MODEL_ID,
     region_name: str = DEFAULT_REGION,
     use_curate_llm: bool = False,
@@ -264,10 +282,6 @@ def _save_recipe_item(
         recipe.ownerName = str(owner_name)
     elif recipe.ownerUsername and not recipe.ownerName:
         recipe.ownerName = recipe.ownerUsername
-    if youtube_url and not recipe.youtubeUrl:
-        recipe.youtubeUrl = str(youtube_url)
-    if source_title and not recipe.sourceTitle:
-        recipe.sourceTitle = str(source_title)
     recipe.curatedRecipe = _build_curated_recipe(
         recipe,
         model_id=model_id,
@@ -281,30 +295,16 @@ def _save_recipe_item(
         if recipe.languageLabel:
             item["languageLabel"] = recipe.languageLabel
     item["notRecipe"] = bool(not_recipe)
+    if thumbnail_key:
+        item["thumbnailKey"] = thumbnail_key
+    if frame_keys:
+        item["frameKeys"] = list(frame_keys)
+    if has_video is not None:
+        item["hasVideo"] = bool(has_video)
     if created_at is not None:
         item["createdAt"] = created_at
     item["updatedAt"] = int(time.time())
     table.put_item(Item=item)
-
-
-def _maybe_fetch_yt_cookies(bucket: str, out_dir: Path, s3_client: Any = None) -> Optional[Path]:
-    """Downloads optional YouTube cookies.txt from S3 into out_dir if configured/present."""
-    if not bucket:
-        return None
-    cookies_key = os.environ.get("YT_COOKIES_S3_KEY", "config/yt_cookies.txt").strip().lstrip("/")
-    if not cookies_key:
-        return None
-    client = s3_client or _get_s3()
-    try:
-        obj = client.get_object(Bucket=bucket, Key=cookies_key)
-        raw = obj["Body"].read()
-    except Exception:
-        return None
-    if not raw or not raw.strip():
-        return None
-    dest = out_dir / "yt_cookies.txt"
-    dest.write_bytes(raw)
-    return dest
 
 
 def _update_stage(table: Any, recipe_id: str, status: str, title: str) -> None:
@@ -362,8 +362,14 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     created_at = existing_item.get("createdAt")
     owner_username = existing_item.get("ownerUsername")
     owner_name = existing_item.get("ownerName")
-    youtube_url = str(evt.get("youtubeUrl") or existing_item.get("youtubeUrl") or "").strip() or None
-    source_title = str(existing_item.get("sourceTitle") or "").strip() or None
+    raw_has_video = evt.get("hasVideo") if "hasVideo" in evt else existing_item.get("hasVideo")
+    has_video: Optional[bool] = bool(raw_has_video) if raw_has_video is not None else None
+    raw_frame_keys = evt.get("frameKeys") if "frameKeys" in evt else existing_item.get("frameKeys")
+    frame_keys = [
+        str(k)
+        for k in (raw_frame_keys or [])
+        if isinstance(k, str) and k.startswith(f"frames/{recipe_id}/")
+    ][:8]
     if lang_choice == "auto" and saved_lang in SUPPORTED_LANGUAGES:
         lang_choice = saved_lang
 
@@ -390,8 +396,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             created_at=created_at,
             owner_username=owner_username,
             owner_name=owner_name,
-            youtube_url=youtube_url,
-            source_title=source_title,
+            frame_keys=frame_keys,
+            has_video=has_video,
         )
         _log_event(recipe_id, "transcribe_failed", elapsedSec=round(time.monotonic() - t0, 2))
         return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
@@ -401,50 +407,6 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return {"ok": True, "recipeId": recipe_id, "ignoredStatus": job_status}
 
     try:
-        if not is_eventbridge and youtube_url:
-            _log_event(recipe_id, "youtube_download_started")
-            _update_stage(table, recipe_id, "UPLOADING", "Downloading YouTube video...")
-            max_mb = int(os.environ.get("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB)))
-            max_bytes = max_mb * 1024 * 1024
-            with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_path = Path(tmpdir)
-                cookies_path = _maybe_fetch_yt_cookies(bucket, tmp_path)
-                media_path, dl_title, canonical_url = download_youtube_media(
-                    youtube_url,
-                    tmp_path,
-                    recipe_id,
-                    max_duration_sec=MAX_DURATION_SEC,
-                    max_bytes=max_bytes,
-                    prefer_single_stream=not shutil.which("ffmpeg"),
-                    cookies_file=cookies_path,
-                )
-                youtube_url = canonical_url
-                if dl_title:
-                    source_title = dl_title
-                ext = media_path.suffix.lower() or ".mp4"
-                audio_key = f"uploads/{recipe_id}{ext}"
-                content_type = _MEDIA_CONTENT_TYPES.get(ext, "application/octet-stream")
-                _get_s3().put_object(
-                    Bucket=bucket,
-                    Key=audio_key,
-                    Body=media_path.read_bytes(),
-                    ContentType=content_type,
-                )
-            table.update_item(
-                Key={"recipeId": recipe_id},
-                UpdateExpression="SET #st = :st, #ti = :ti, audioKey = :ak, youtubeUrl = :yt, sourceTitle = :src, updatedAt = :ts",
-                ExpressionAttributeNames={"#st": "status", "#ti": "title"},
-                ExpressionAttributeValues={
-                    ":st": "TRANSCRIBING",
-                    ":ti": "Transcribing audio...",
-                    ":ak": audio_key,
-                    ":yt": youtube_url,
-                    ":src": source_title,
-                    ":ts": int(time.time()),
-                },
-            )
-            _log_event(recipe_id, "youtube_download_completed", audioKey=audio_key)
-
         if not is_eventbridge:
             _log_event(recipe_id, "stt_started", language=lang_choice)
             transcribe_data, resolved_lang, duration_sec, stt_used = _transcribe_audio_cloud(
@@ -480,15 +442,14 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
-                youtube_url=youtube_url,
-                source_title=source_title,
             )
             _log_event(recipe_id, "duration_exceeded", durationSec=round(duration_sec, 1))
             return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
 
-        # Guard 2: Reject silent / music-only clips (< 5 words)
+        # Guard 1: Reject silent / music-only clips (< 5 words)
         full_text = extract_transcript_text(transcribe_data)
         if len(full_text.split()) < 5:
+            _delete_s3_keys(bucket, frame_keys)
             silent_recipe = Recipe(
                 recipeId=recipe_id,
                 status="FAILED",
@@ -507,11 +468,56 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
-                youtube_url=youtube_url,
-                source_title=source_title,
             )
             _log_event(recipe_id, "no_speech_detected", wordCount=len(full_text.split()))
             return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
+
+        # Pre-extraction Bedrock multimodal video & gesture analysis (Nova 2 Lite)
+        visual_by_seg = {}
+        video_is_cooking: Optional[bool] = None
+        media_ext = Path(audio_key).suffix.lower()
+        should_try_video = (
+            has_video is not False
+            and (media_ext in VIDEO_EXT_TO_BEDROCK_FORMAT or bool(frame_keys))
+            and (time.monotonic() - t0) < 150.0
+        )
+        if should_try_video:
+            video_bytes: Optional[bytes] = None
+            if bucket and media_ext in VIDEO_EXT_TO_BEDROCK_FORMAT:
+                try:
+                    video_bytes = _get_s3().get_object(Bucket=bucket, Key=audio_key)["Body"].read()
+                except Exception:
+                    video_bytes = None
+            frame_images: list[tuple[str, bytes]] = []
+            if bucket and frame_keys and (not video_bytes or len(video_bytes) > 24 * 1024 * 1024):
+                s3_cli = _get_s3()
+                for fk in frame_keys:
+                    try:
+                        frame_images.append((fk, s3_cli.get_object(Bucket=bucket, Key=fk)["Body"].read()))
+                    except Exception:
+                        pass
+
+            if video_bytes or frame_images:
+                _update_stage(table, recipe_id, "EXTRACTING", "Analyzing video frames & gestures...")
+                vision_model = os.environ.get("VISION_MODEL_ID", "").strip() or model_id
+                visual_by_seg, video_is_cooking = analyze_video_bedrock(
+                    transcribe_data,
+                    video_bytes=video_bytes,
+                    video_ext=media_ext,
+                    frame_keys=frame_keys,
+                    frame_images=frame_images,
+                    model_id=vision_model,
+                    region_name=region_name,
+                    explicit_has_video=has_video,
+                    s3_video_uri=f"s3://{bucket}/{audio_key}" if bucket else None,
+                )
+                _log_event(
+                    recipe_id,
+                    "vision_completed",
+                    visualSegments=len(visual_by_seg),
+                    videoIsCooking=video_is_cooking,
+                    frameCount=len(frame_keys),
+                )
 
         _log_event(recipe_id, "extracting_started")
         _update_stage(table, recipe_id, "EXTRACTING", "Extracting & grounding recipe...")
@@ -526,11 +532,73 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         )
         verified = result.recipe
 
+        # Guard 2: Joint audio + video (Bedrock Vision) recipe decision with mismatch reporting
         err_lower = (verified.errorMessage or "").lower()
-        is_not_recipe = verified.status == "FAILED" and any(
+        flagged_by_model = verified.status == "FAILED" and any(
             kw in err_lower for kw in ("cooking", "recipe", "food", "not a")
         )
-        if is_not_recipe:
+        audio_is_cooking = not flagged_by_model
+
+        if video_is_cooking is not None and audio_is_cooking != video_is_cooking:
+            _delete_s3_keys(bucket, frame_keys)
+            if audio_is_cooking and not video_is_cooking:
+                mismatch_msg = (
+                    "Audio/video mismatch: the audio mentions cooking, but the video frames "
+                    "do not appear to show a recipe. Please upload a matching recipe video."
+                )
+            else:
+                mismatch_msg = (
+                    "Audio/video mismatch: the video appears to show cooking, but the audio "
+                    "does not contain recipe instructions. Please upload a video with clear spoken recipe steps."
+                )
+            mismatch_item = Recipe(
+                recipeId=recipe_id,
+                status="FAILED",
+                title="Not a Recipe Video",
+                audioKey=audio_key,
+                errorMessage=mismatch_msg,
+            )
+            _save_recipe_item(
+                table,
+                mismatch_item,
+                language=resolved_lang,
+                not_recipe=True,
+                created_at=created_at,
+                owner_username=owner_username,
+                owner_name=owner_name,
+            )
+            _log_event(
+                recipe_id,
+                "not_recipe_mismatch",
+                audioIsCooking=audio_is_cooking,
+                videoIsCooking=video_is_cooking,
+                elapsedSec=round(time.monotonic() - t0, 2),
+            )
+            return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
+
+        if not audio_is_cooking and video_is_cooking is False:
+            _delete_s3_keys(bucket, frame_keys)
+            both_not_recipe = Recipe(
+                recipeId=recipe_id,
+                status="FAILED",
+                title="Not a Recipe Video",
+                audioKey=audio_key,
+                errorMessage="Neither the audio nor the video appears to be a recipe. Please upload a recipe video.",
+            )
+            _save_recipe_item(
+                table,
+                both_not_recipe,
+                language=resolved_lang,
+                not_recipe=True,
+                created_at=created_at,
+                owner_username=owner_username,
+                owner_name=owner_name,
+            )
+            _log_event(recipe_id, "not_recipe", elapsedSec=round(time.monotonic() - t0, 2))
+            return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
+
+        if not audio_is_cooking:
+            _delete_s3_keys(bucket, frame_keys)
             not_recipe_item = Recipe(
                 recipeId=recipe_id,
                 status="FAILED",
@@ -546,8 +614,6 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
-                youtube_url=youtube_url,
-                source_title=source_title,
             )
             _log_event(recipe_id, "not_recipe", elapsedSec=round(time.monotonic() - t0, 2))
             return {"ok": True, "recipeId": recipe_id, "status": "FAILED", "notRecipe": True}
@@ -574,11 +640,13 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 created_at=created_at,
                 owner_username=owner_username,
                 owner_name=owner_name,
-                youtube_url=youtube_url,
-                source_title=source_title,
+                frame_keys=frame_keys,
+                has_video=has_video,
             )
             _log_event(recipe_id, "empty_extraction", elapsedSec=round(time.monotonic() - t0, 2))
             return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}
+
+        verified = attach_visual_evidence(verified, visual_by_seg)
 
         judge_flagged = 0
         judge_enabled = os.environ.get("ENABLE_SUPPORT_JUDGE", "true").lower() in {
@@ -611,6 +679,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             verified.removedQuestions.extend(removed_qs)
             _log_event(recipe_id, "questions_filtered", removedCount=len(removed_qs))
 
+        thumbnail_key = _first_thumbnail_key(verified, frame_keys)
         _save_recipe_item(
             table,
             verified,
@@ -619,8 +688,9 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             created_at=created_at,
             owner_username=owner_username,
             owner_name=owner_name,
-            youtube_url=youtube_url,
-            source_title=source_title,
+            thumbnail_key=thumbnail_key,
+            frame_keys=frame_keys,
+            has_video=has_video,
             model_id=model_id,
             region_name=region_name,
             use_curate_llm=(verified.status == "READY" and (time.monotonic() - t0) < 160.0),
@@ -664,7 +734,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             created_at=created_at,
             owner_username=owner_username,
             owner_name=owner_name,
-            youtube_url=youtube_url,
-            source_title=source_title,
+            frame_keys=frame_keys,
+            has_video=has_video,
         )
         return {"ok": False, "recipeId": recipe_id, "status": "FAILED"}

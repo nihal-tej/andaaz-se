@@ -80,7 +80,6 @@ let recipeRecordTimer = null;
 let recipeRecordStart = 0;
 let currentHasAudio = false;
 let currentMediaType = null;
-let currentYoutubeUrl = null;
 let currentRecipeLanguage = null;
 let currentStatusFilter = "ALL";
 let pollTimer = null;
@@ -88,6 +87,8 @@ let searchDebounce = null;
 let activeRecorder = null;
 let activeRecordBtn = null;
 let activeStream = null;
+let _checkedRecipeId = null;
+let _checkedIngredients = new Set();
 
 const el = (id) => document.getElementById(id);
 
@@ -108,13 +109,6 @@ function formatTime(startStr) {
   const m = Math.floor(sec / 60);
   const s = String(sec % 60).padStart(2, "0");
   return `${m}:${s}`;
-}
-
-function youtubeTimeLink(startStr) {
-  if (!currentYoutubeUrl) return "";
-  const sec = Math.max(0, Math.floor(parseFloat(startStr) || 0));
-  const sep = currentYoutubeUrl.includes("?") ? "&" : "?";
-  return `<a class="yt-jump" href="${escapeHtml(currentYoutubeUrl)}${sep}t=${sec}" target="_blank" rel="noopener">YT &#8599;</a>`;
 }
 
 function stateLabel(state) {
@@ -152,7 +146,6 @@ function setBanner(msg) {
 }
 
 function setBusy(busy) {
-  el("yt-btn").disabled = busy;
   el("submit-btn").disabled = busy;
 }
 
@@ -704,29 +697,72 @@ async function loadCuratedRecipes() {
   }
 }
 
+function historyChipLabel(r) {
+  const title = String(r.title || "Untitled Recipe").trim();
+  return title.length > 28 ? `${title.slice(0, 27)}…` : title;
+}
+
 async function loadHistory() {
   try {
     const res = await apiFetch(apiUrl("/recipes?scope=mine"));
     const items = await res.json();
     const sec = el("history-section");
     const list = el("history-list");
+    const clearBtn = el("clear-failed-btn");
     if (!items.length) {
       sec.classList.add("hidden");
+      clearBtn?.classList.add("hidden");
       return;
+    }
+    const failedCount = items.filter((r) => r.status === "FAILED").length;
+    if (clearBtn) {
+      clearBtn.classList.toggle("hidden", failedCount === 0);
+      clearBtn.textContent = `Clear failed (${failedCount})`;
     }
     sec.classList.remove("hidden");
     list.innerHTML = items
       .map(
         (r) => `
-        <button class="history-chip ${r.recipeId === currentRecipeId ? "active" : ""}"
+        <button class="history-chip ${r.recipeId === currentRecipeId ? "active" : ""} ${r.status === "FAILED" ? "is-failed" : ""}"
                 data-id="${escapeHtml(r.recipeId)}"
+                title="${escapeHtml(r.title)}"
                 onclick="selectRecipe(this.dataset.id, 'add')">
-          ${escapeHtml(r.title)}
+          <span class="history-dot dot-${escapeHtml(r.status)}"></span>
+          <span>${escapeHtml(historyChipLabel(r))}</span>
         </button>`
       )
       .join("");
   } catch {}
 }
+
+window.clearFailedRecipes = async function () {
+  const btn = el("clear-failed-btn");
+  if (!window.confirm("Delete all of your failed recipes permanently?")) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch(apiUrl("/recipes/failed"), { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.detail || "Could not clear failed recipes.");
+      return;
+    }
+    const deletedIds = new Set(data.deletedIds || []);
+    const count = Number(data.deletedCount || deletedIds.size || 0);
+    if (currentRecipeId && deletedIds.has(currentRecipeId)) {
+      currentRecipeId = null;
+      currentRecipeData = null;
+      syncRecipeQueryParam(null);
+      el("recipe-section").classList.add("hidden");
+    }
+    showToast(count ? `Cleared ${count} failed recipe${count === 1 ? "" : "s"}.` : "No failed recipes to clear.");
+    loadHistory();
+    loadCuratedRecipes();
+  } catch {
+    showToast("Could not reach the server.");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+};
 
 window.selectRecipe = async function (recipeId, fromPage = "discover") {
   clearTimeout(pollTimer);
@@ -767,7 +803,6 @@ async function fetchAndRender(recipeId) {
       ingredients: [],
       steps: [],
       questions: [],
-      blocked: [],
       errorMessage: msg,
     });
     showToast(msg);
@@ -779,11 +814,7 @@ async function fetchAndRender(recipeId) {
 
   const pollInterval = IS_AWS_MODE ? 3000 : 1500;
   if (recipe.status === "UPLOADING") {
-    setBanner(
-      recipe.youtubeUrl || !IS_AWS_MODE
-        ? "Downloading video/audio from YouTube..."
-        : "Uploading audio..."
-    );
+    setBanner("Uploading audio...");
     pollTimer = setTimeout(() => fetchAndRender(recipeId), pollInterval);
   } else if (recipe.status === "TRANSCRIBING") {
     setBanner("Transcribing audio with Sarvam AI (EN / HI / TE)...");
@@ -901,6 +932,50 @@ window.submitRename = async function (event) {
   }
 };
 
+window.retryCurrentRecipe = async function () {
+  if (!currentRecipeId) return;
+  const retryBtn = el("retry-recipe-btn");
+  const errRetryBtn = el("error-retry-btn");
+  if (retryBtn) retryBtn.disabled = true;
+  if (errRetryBtn) errRetryBtn.disabled = true;
+  setBanner("Retrying recipe processing...");
+  try {
+    const res = await apiFetch(apiUrl(`/recipes/${encodeURIComponent(currentRecipeId)}/retry`), {
+      method: "POST",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setBanner("");
+      showToast(data.detail || "Could not retry recipe.");
+      return;
+    }
+    renderRecipe(data);
+    loadHistory();
+    clearTimeout(pollTimer);
+    const pollInterval = IS_AWS_MODE ? 3000 : 1500;
+    pollTimer = setTimeout(() => fetchAndRender(currentRecipeId), pollInterval);
+    showToast("Retrying recipe...");
+  } catch {
+    setBanner("");
+    showToast("Could not reach the server.");
+  } finally {
+    if (retryBtn) retryBtn.disabled = false;
+    if (errRetryBtn) errRetryBtn.disabled = false;
+  }
+};
+
+window.copyShareLink = async function () {
+  if (!currentRecipeId) return;
+  const url = new URL(window.location.href);
+  url.searchParams.set("recipe", currentRecipeId);
+  try {
+    await navigator.clipboard.writeText(url.toString());
+    showToast("Recipe link copied to clipboard.");
+  } catch {
+    showToast("Could not copy link automatically.");
+  }
+};
+
 window.deleteCurrentRecipe = async function () {
   if (!currentRecipeId) return;
   if (!window.confirm("Delete this recipe and its stored audio/frames permanently?")) return;
@@ -936,8 +1011,13 @@ function renderCookingStep() {
   }
   const visEl = el("cooking-visual");
   if (visEl) {
-    visEl.innerHTML = "";
-    visEl.classList.add("hidden");
+    if (st.visualEvidence) {
+      visEl.innerHTML = renderVisualEvidence(st.visualEvidence, `Step ${cookingStepIdx + 1}`);
+      visEl.classList.remove("hidden");
+    } else {
+      visEl.innerHTML = "";
+      visEl.classList.add("hidden");
+    }
   }
   el("cooking-play-btn").onclick = () => jumpAudio(st.start, `Step ${cookingStepIdx + 1}`);
   el("cooking-speak-btn").onclick = () => speakText(st.text);
@@ -1009,7 +1089,7 @@ window.toggleRecipeRecording = async function (btn) {
     const langVal = el("language-select").value;
     if (IS_AWS_MODE) {
       const recordedFile = new File([blob], `recording.${ext}`, { type: blob.type });
-      uploadFileToAws(recordedFile, langVal);
+      uploadFileToAws(recordedFile, langVal, { isAudioOnly: true });
       return;
     }
     const fd = new FormData();
@@ -1022,10 +1102,22 @@ window.toggleRecipeRecording = async function (btn) {
 
 function renderRecipe(recipe) {
   currentRecipeData = recipe;
+  if (recipe.recipeId !== _checkedRecipeId) {
+    _checkedRecipeId = recipe.recipeId;
+    _checkedIngredients = new Set();
+  }
   const isOwner = Boolean(recipe.isOwner);
+  const canRetry =
+    isOwner &&
+    recipe.status === "FAILED" &&
+    !recipe.notRecipe &&
+    Boolean(recipe.hasAudio);
+  const canShare = recipe.status === "READY" && !recipe.notRecipe;
   el("recipe-section").classList.remove("hidden");
   el("recipe-title").textContent = recipe.title;
   el("cooking-mode-btn")?.classList.toggle("hidden", !(recipe.steps && recipe.steps.length));
+  el("retry-recipe-btn")?.classList.toggle("hidden", !canRetry);
+  el("share-recipe-btn")?.classList.toggle("hidden", !canShare);
   el("delete-recipe-btn")?.classList.toggle("hidden", !isOwner);
   const canRename = isOwner && !recipe.notRecipe && !["UPLOADING", "TRANSCRIBING", "EXTRACTING"].includes(recipe.status);
   el("rename-recipe-btn")?.classList.toggle("hidden", !canRename);
@@ -1040,17 +1132,12 @@ function renderRecipe(recipe) {
     ownerMeta.classList.remove("hidden");
   }
 
-  currentYoutubeUrl = recipe.youtubeUrl || null;
   currentRecipeLanguage = recipe.language || null;
   if (el("qa-language-select") && currentRecipeLanguage && !el("qa-language-select").dataset.userChanged) {
     el("qa-language-select").value = currentRecipeLanguage;
   }
   const srcMeta = el("source-meta");
-  if (currentYoutubeUrl) {
-    const label = recipe.sourceTitle || currentYoutubeUrl;
-    srcMeta.innerHTML = `Source video: <a href="${escapeHtml(currentYoutubeUrl)}" target="_blank" rel="noopener">${escapeHtml(label)} &#8599;</a>`;
-    srcMeta.classList.remove("hidden");
-  } else if (recipe.mediaExpired && !recipe.notRecipe) {
+  if (recipe.mediaExpired && !recipe.notRecipe) {
     srcMeta.textContent = "Original audio/video expired after 7 days (saved recipe & method are preserved).";
     srcMeta.classList.remove("hidden");
   } else {
@@ -1122,6 +1209,8 @@ function renderRecipe(recipe) {
     errBox.classList.add("hidden");
     qCard.classList.add("hidden");
     recipeCols.classList.add("hidden");
+    el("curated-final-card")?.classList.add("hidden");
+    if (el("curated-final-body")) el("curated-final-body").innerHTML = "";
     el("recipe-stats").innerHTML = recipe.languageLabel
       ? `<span class="pill pill-muted">Language: ${escapeHtml(recipe.languageLabel)}</span>`
       : "";
@@ -1131,10 +1220,29 @@ function renderRecipe(recipe) {
   notRecipeBox.classList.add("hidden");
 
   if (recipe.status === "FAILED") {
-    errBox.textContent = recipe.errorMessage || "Something went wrong while processing this clip.";
+    const errText = el("error-text");
+    const errActions = el("error-actions");
+    const msg = recipe.errorMessage || "Something went wrong while processing this clip.";
+    if (errText) {
+      errText.textContent = msg;
+    } else {
+      errBox.textContent = msg;
+    }
+    if (errActions) {
+      const actionBtns = [];
+      if (canRetry) {
+        actionBtns.push(
+          `<button type="button" id="error-retry-btn" class="btn btn-primary btn-sm" onclick="retryCurrentRecipe()">Retry</button>`
+        );
+      }
+      errActions.innerHTML = actionBtns.join("");
+      errActions.classList.toggle("hidden", actionBtns.length === 0);
+    }
     errBox.classList.remove("hidden");
     qCard.classList.add("hidden");
     recipeCols.classList.add("hidden");
+    el("curated-final-card")?.classList.add("hidden");
+    if (el("curated-final-body")) el("curated-final-body").innerHTML = "";
     el("recipe-stats").innerHTML = "";
     return;
   }
@@ -1246,9 +1354,9 @@ function renderRecipe(recipe) {
                       onclick="jumpAudio(this.dataset.start, this.dataset.label)">
                 &#9654; ${formatTime(ing.start)}
               </button>
-              ${youtubeTimeLink(ing.start)}
             </span>
           </div>
+          ${renderVisualEvidence(ing.visualEvidence, ing.name)}
           ${inlineQ}
         </li>`;
         })
@@ -1260,9 +1368,6 @@ function renderRecipe(recipe) {
   const curatedSteps = (recipe.curatedRecipe && Array.isArray(recipe.curatedRecipe.steps))
     ? recipe.curatedRecipe.steps
     : [];
-  const blockedSteps = (recipe.blocked || []).filter(
-    (b) => String(b.itemType || "").toLowerCase() === "step" && (b.name || b.quote)
-  );
 
   if (primarySteps.length) {
     stepsList.innerHTML = primarySteps
@@ -1283,9 +1388,9 @@ function renderRecipe(recipe) {
                       onclick="jumpAudio(this.dataset.start, this.dataset.label)">
                 &#9654; Hear it (${formatTime(st.start)})
               </button>
-              ${youtubeTimeLink(st.start)}
             </span>
           </div>
+          ${renderVisualEvidence(st.visualEvidence, `Step ${idx + 1}`)}
           ${renderInlineQuestion(openQuestionFor("step", idx))}
         </li>`
       )
@@ -1302,44 +1407,8 @@ function renderRecipe(recipe) {
         </li>`
       )
       .join("");
-  } else if (blockedSteps.length) {
-    stepsList.innerHTML = blockedSteps
-      .map(
-        (b, idx) => `
-        <li class="item-card">
-          <div class="item-top">
-            <div><strong>Step ${idx + 1}.</strong> ${escapeHtml(b.name || b.quote)}</div>
-          </div>
-        </li>`
-      )
-      .join("");
   } else {
     stepsList.innerHTML = `<li class="muted">No steps extracted yet.</li>`;
-  }
-
-  const blockedCard = el("blocked-card");
-  const blockedList = el("blocked-list");
-  if (blockedCard && blockedList) {
-    const blocked = recipe.blocked || [];
-    if (blocked.length) {
-      blockedCard.classList.remove("hidden");
-      blockedList.innerHTML = blocked
-        .map(
-          (b) => `
-        <li class="item-card">
-          <div class="item-top">
-            <div><strong>${escapeHtml(b.name)}</strong></div>
-            <span class="pill pill-FAILED">${escapeHtml(b.itemType)}</span>
-          </div>
-          ${b.quote ? `<div class="quote"><span>Quote: &ldquo;${escapeHtml(b.quote)}&rdquo;</span></div>` : ""}
-          <div class="blocked-reason">Blocked: ${escapeHtml(b.reason)}</div>
-        </li>`
-        )
-        .join("");
-    } else {
-      blockedCard.classList.add("hidden");
-      blockedList.innerHTML = "";
-    }
   }
 
   renderCuratedFinalRecipe(recipe);
@@ -1369,12 +1438,18 @@ function renderCuratedFinalRecipe(recipe) {
 
   const curatedTitle = (curated && curated.title) ? curated.title : recipe.title;
   const ingHtml = curatedIngs.length
-    ? `<ul class="curated-final-list">${curatedIngs
-        .map((ing) => {
+    ? `<ul class="curated-final-list curated-check-list">${curatedIngs
+        .map((ing, idx) => {
           const shownQty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
-          return `<li><strong>${escapeHtml(ing.name)}</strong>${
-            shownQty ? ` — ${escapeHtml(shownQty)}` : ""
-          }</li>`;
+          const checked = _checkedIngredients.has(idx);
+          return `<li class="curated-check-item ${checked ? "is-checked" : ""}">
+            <label class="curated-check-label">
+              <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleCuratedIngredient(${idx}, this.checked)" />
+              <span class="curated-check-text"><strong>${escapeHtml(ing.name)}</strong>${
+                shownQty ? ` — ${escapeHtml(shownQty)}` : ""
+              }</span>
+            </label>
+          </li>`;
         })
         .join("")}</ul>`
     : `<p class="muted">No ingredients listed.</p>`;
@@ -1404,6 +1479,59 @@ function renderCuratedFinalRecipe(recipe) {
   `;
   card.classList.remove("hidden");
 }
+
+window.toggleCuratedIngredient = function (idx, isChecked) {
+  if (isChecked) {
+    _checkedIngredients.add(idx);
+  } else {
+    _checkedIngredients.delete(idx);
+  }
+  const items = document.querySelectorAll("#curated-final-body .curated-check-item");
+  if (items[idx]) items[idx].classList.toggle("is-checked", isChecked);
+};
+
+window.downloadCuratedMarkdown = function () {
+  const recipe = currentRecipeData;
+  if (!recipe) return;
+  const curated = recipe.curatedRecipe || null;
+  const curatedTitle = (curated && curated.title) ? curated.title : recipe.title;
+  const curatedIngs = (curated && curated.ingredients && curated.ingredients.length)
+    ? curated.ingredients
+    : (recipe.ingredients || []);
+  const curatedSteps = (curated && curated.steps && curated.steps.length)
+    ? curated.steps
+    : (recipe.steps || []);
+  const lines = [`# ${curatedTitle}`];
+  if (recipe.ownerName || recipe.ownerUsername) {
+    lines.push("", `_Created by ${recipe.ownerName || recipe.ownerUsername}_`);
+  }
+  if (currentScale !== 1) {
+    lines.push("", `**Scale:** ${currentScale}x`);
+  }
+  lines.push("", "## Ingredients");
+  for (const ing of curatedIngs) {
+    const qty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+    lines.push(qty ? `- **${ing.name}** — ${qty}` : `- **${ing.name}**`);
+  }
+  lines.push("", "## Method");
+  curatedSteps.forEach((st, i) => {
+    const cuePart = st.cue ? ` _(Cue: ${st.cue})_` : "";
+    lines.push(`${i + 1}. ${st.text}${cuePart}`);
+  });
+  const slug = String(curatedTitle || "recipe")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "recipe";
+  const blob = new Blob([lines.join("\n") + "\n"], { type: "text/markdown;charset=utf-8" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = `${slug}.md`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  showToast(`Downloaded ${slug}.md`);
+};
 
 window.copyCuratedRecipe = async function () {
   const recipe = currentRecipeData;
@@ -1469,7 +1597,119 @@ window.submitAnswer = async function (event, questionId) {
   showToast("Recipe updated from family answer.");
 };
 
-async function uploadFileToAws(file, language) {
+async function extractVideoFramesAws(file, maxFrames = 6) {
+  const name = String(file?.name || "").toLowerCase();
+  const mime = String(file?.type || "").toLowerCase();
+  if (mime.startsWith("audio/")) {
+    return { hasVideo: false, frames: [] };
+  }
+  const maybeVideo = mime.startsWith("video/") || name.endsWith(".mp4") || name.endsWith(".webm");
+  if (!maybeVideo || typeof document === "undefined") {
+    return { hasVideo: false, frames: [] };
+  }
+
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    const objUrl = URL.createObjectURL(file);
+    let settled = false;
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      try {
+        video.removeAttribute("src");
+        video.load();
+      } catch {}
+      URL.revokeObjectURL(objUrl);
+      resolve(res);
+    };
+
+    const hardTimer = setTimeout(() => finish({ hasVideo: mime.startsWith("video/"), frames: [] }), 6500);
+
+    video.onerror = () => finish({ hasVideo: mime.startsWith("video/"), frames: [] });
+    video.onloadedmetadata = async () => {
+      const vw = video.videoWidth || 0;
+      const vh = video.videoHeight || 0;
+      const dur = video.duration;
+      if (vw <= 0 || vh <= 0) {
+        finish({ hasVideo: false, frames: [] });
+        return;
+      }
+      if (!Number.isFinite(dur) || dur <= 0) {
+        finish({ hasVideo: true, frames: [] });
+        return;
+      }
+
+      const targetW = Math.min(640, vw);
+      const targetH = Math.max(1, Math.round((vh * targetW) / vw));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        finish({ hasVideo: true, frames: [] });
+        return;
+      }
+
+      const count = dur <= 2 ? 1 : Math.min(maxFrames, Math.max(2, Math.ceil(dur / 25)));
+      const timestamps = [];
+      if (count === 1) {
+        timestamps.push(Math.min(0.5, dur * 0.5));
+      } else {
+        const startT = Math.min(0.5, dur * 0.08);
+        const endT = Math.max(startT, dur * 0.92);
+        const step = (endT - startT) / (count - 1);
+        for (let i = 0; i < count; i++) {
+          timestamps.push(startT + i * step);
+        }
+      }
+
+      const frames = [];
+      for (const tSec of timestamps) {
+        if (settled) break;
+        const captured = await new Promise((resSeek) => {
+          const seekTimer = setTimeout(() => resSeek(null), 1500);
+          video.onseeked = () => {
+            clearTimeout(seekTimer);
+            try {
+              ctx.drawImage(video, 0, 0, targetW, targetH);
+              canvas.toBlob(
+                (blob) => {
+                  if (!blob || blob.size <= 200 || blob.size > 500 * 1024) {
+                    resSeek(null);
+                    return;
+                  }
+                  const ms = Math.round(tSec * 1000);
+                  resSeek({ blob, filename: `frame_${ms}.jpg` });
+                },
+                "image/jpeg",
+                0.78
+              );
+            } catch {
+              resSeek(null);
+            }
+          };
+          try {
+            video.currentTime = tSec;
+          } catch {
+            clearTimeout(seekTimer);
+            resSeek(null);
+          }
+        });
+        if (captured) frames.push(captured);
+      }
+      finish({ hasVideo: true, frames });
+    };
+
+    video.src = objUrl;
+  });
+}
+
+async function uploadFileToAws(file, language, options = {}) {
   const name = String(file?.name || "");
   const dotIdx = name.lastIndexOf(".");
   const ext = dotIdx >= 0 ? name.slice(dotIdx).toLowerCase() : "";
@@ -1494,6 +1734,16 @@ async function uploadFileToAws(file, language) {
   }
 
   setBusy(true);
+  const { isAudioOnly = false } = options;
+  let hasVideo = false;
+  let frames = [];
+  if (!isAudioOnly && (ext === ".mp4" || ext === ".webm" || String(file.type || "").startsWith("video/"))) {
+    setBanner("Inspecting video & capturing keyframes...");
+    const probed = await extractVideoFramesAws(file);
+    hasVideo = probed.hasVideo;
+    frames = probed.frames;
+  }
+
   setBanner("Creating secure upload link...");
   try {
     const createRes = await apiFetch(apiUrl("/recipes"), {
@@ -1504,6 +1754,7 @@ async function uploadFileToAws(file, language) {
         sizeBytes: file.size,
         contentType: file.type || "application/octet-stream",
         language: language || "auto",
+        hasVideo,
       }),
     });
     const created = await createRes.json().catch(() => ({}));
@@ -1514,7 +1765,7 @@ async function uploadFileToAws(file, language) {
       return;
     }
 
-    setBanner("Uploading audio directly to S3...");
+    setBanner(hasVideo ? "Uploading video & keyframes directly to S3..." : "Uploading audio directly to S3...");
     const s3Form = new FormData();
     Object.entries(created.uploadFields || {}).forEach(([k, v]) => s3Form.append(k, String(v)));
     s3Form.append("file", file);
@@ -1527,11 +1778,35 @@ async function uploadFileToAws(file, language) {
       return;
     }
 
+    const uploadedFrameKeys = [];
+    if (frames.length && created.frameUploadUrl && created.frameUploadFields) {
+      const prefix = created.frameKeyPrefix || `frames/${created.recipeId}/`;
+      const uploads = await Promise.allSettled(
+        frames.map(async (fr) => {
+          const ff = new FormData();
+          Object.entries(created.frameUploadFields).forEach(([k, v]) => ff.append(k, String(v)));
+          ff.append("file", fr.blob, fr.filename);
+          const upRes = await fetch(created.frameUploadUrl, { method: "POST", body: ff });
+          if (!upRes.ok) throw new Error("Frame upload failed");
+          return `${prefix}${fr.filename}`;
+        })
+      );
+      for (const item of uploads) {
+        if (item.status === "fulfilled" && item.value) {
+          uploadedFrameKeys.push(item.value);
+        }
+      }
+    }
+
     setBanner("Starting speech-to-text & extraction...");
     const procRes = await apiFetch(apiUrl(`/recipes/${encodeURIComponent(created.recipeId)}/process`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ language: language || "auto" }),
+      body: JSON.stringify({
+        language: language || "auto",
+        hasVideo,
+        frameKeys: uploadedFrameKeys,
+      }),
     });
     const procData = await procRes.json().catch(() => ({}));
     if (!procRes.ok) {
@@ -1545,39 +1820,6 @@ async function uploadFileToAws(file, language) {
     currentRecipeId = created.recipeId;
     syncRecipeQueryParam(created.recipeId);
     renderRecipe(procData);
-    clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => fetchAndRender(currentRecipeId), 3000);
-  } catch {
-    setBanner("Could not reach the server. Check your connection and API URL.");
-    showToast("Could not reach the server.");
-  } finally {
-    setBusy(false);
-  }
-}
-
-async function startYoutubeAws(youtubeUrl, language) {
-  setBusy(true);
-  setBanner("Downloading video/audio from YouTube...");
-  try {
-    const res = await apiFetch(apiUrl("/recipes"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        youtubeUrl,
-        language: language || "auto",
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const msg = data.detail || "Could not start YouTube processing.";
-      setBanner(msg);
-      showToast(msg);
-      return;
-    }
-    lastListPage = "add";
-    currentRecipeId = data.recipeId;
-    syncRecipeQueryParam(data.recipeId);
-    renderRecipe(data);
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => fetchAndRender(currentRecipeId), 3000);
   } catch {
@@ -1731,21 +1973,6 @@ el("status-filters").addEventListener("click", (e) => {
   loadCuratedRecipes();
 });
 
-el("youtube-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const url = el("youtube-input").value.trim();
-  if (!url) return;
-  const langVal = el("language-select").value;
-  if (IS_AWS_MODE) {
-    startYoutubeAws(url, langVal);
-    return;
-  }
-  const fd = new FormData();
-  fd.append("youtube_url", url);
-  fd.append("language", langVal);
-  startJob(fd, "Downloading video/audio from YouTube...");
-});
-
 el("media-input").addEventListener("change", (e) => {
   el("media-name").textContent =
     e.target.files[0]?.name ||
@@ -1774,13 +2001,25 @@ el("upload-form").addEventListener("submit", (e) => {
   }
   const fd = new FormData();
   if (!mediaFile && !jsonFile) {
-    showToast("Select an audio/video clip, open the optional Transcribe JSON box, or paste a YouTube link above.");
+    showToast("Select an audio/video clip or open the optional Transcribe JSON box.");
     return;
   }
   if (mediaFile) fd.append("media", mediaFile);
   if (jsonFile) fd.append("transcript", jsonFile);
   fd.append("language", langVal);
   startJob(fd, "Uploading and starting pipeline...");
+});
+
+document.addEventListener("keydown", (e) => {
+  const modal = el("cooking-modal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  if (e.key === "Escape") {
+    window.closeCookingMode();
+  } else if (e.key === "ArrowLeft") {
+    window.stepCookingMode(-1);
+  } else if (e.key === "ArrowRight") {
+    window.stepCookingMode(1);
+  }
 });
 
 configureUiForMode();

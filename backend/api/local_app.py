@@ -55,7 +55,6 @@ from api.video_local import (
     attach_visual_evidence,
     has_video_stream,
 )
-from api.youtube_local import download_youtube_audio, extract_youtube_id
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 ROOT_DIR = BACKEND_DIR.parent
@@ -263,8 +262,6 @@ def _sync_recipe_display_fields(recipe: Recipe) -> Recipe:
     lang_code = recipe.language or meta.get("language")
     recipe.language = lang_code
     recipe.languageLabel = SUPPORTED_LANGUAGES.get(lang_code) if lang_code else recipe.languageLabel
-    recipe.youtubeUrl = recipe.youtubeUrl or meta.get("youtubeUrl")
-    recipe.sourceTitle = recipe.sourceTitle or meta.get("sourceTitle")
     recipe.ownerUsername = recipe.ownerUsername or meta.get("ownerUsername")
     recipe.ownerName = recipe.ownerName or meta.get("ownerName") or recipe.ownerUsername
     all_answered = all(bool(q.answer) for q in recipe.questions)
@@ -351,8 +348,6 @@ def _save_not_recipe(
             "hasAudio": False,
             "audioUrl": None,
             "mediaType": None,
-            "youtubeUrl": meta.get("youtubeUrl"),
-            "sourceTitle": meta.get("sourceTitle"),
             "language": lang_code,
             "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
             "ownerUsername": meta.get("ownerUsername"),
@@ -386,8 +381,6 @@ def _save_failed_ephemeral(
             "hasAudio": False,
             "audioUrl": None,
             "mediaType": None,
-            "youtubeUrl": meta.get("youtubeUrl"),
-            "sourceTitle": meta.get("sourceTitle"),
             "language": lang_code,
             "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
             "ownerUsername": meta.get("ownerUsername"),
@@ -418,6 +411,7 @@ async def _save_upload_chunked(upload: UploadFile, dest: Path) -> None:
 
 def _serialize_recipe(recipe: Recipe, current_user: Optional[dict[str, str]] = None) -> dict[str, Any]:
     data = recipe.model_dump(mode="json")
+    data.pop("blocked", None)  # Kept in local JSON storage only; never exposed to users
     meta = _load_meta(recipe.recipeId)
     media_path = _media_file_for(recipe)
     has_media = media_path is not None
@@ -430,8 +424,6 @@ def _serialize_recipe(recipe: Recipe, current_user: Optional[dict[str, str]] = N
     data["mediaExpired"] = bool(
         not has_media and recipe.audioKey and recipe.status in {"READY", "NEEDS_ANSWERS"}
     )
-    data["youtubeUrl"] = meta.get("youtubeUrl")
-    data["sourceTitle"] = meta.get("sourceTitle")
     data["language"] = lang_code
     data["languageLabel"] = SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None
     data["notRecipe"] = bool(meta.get("notRecipe", False))
@@ -452,30 +444,14 @@ def _run_pipeline_sync(
     audio_key: str,
     media_path: Optional[Path],
     transcribe_data: Optional[dict[str, Any]],
-    youtube_url: Optional[str] = None,
     language: str = "auto",
 ) -> None:
     t0 = time.monotonic()
-    _log_event(recipe_id, "started", hasYoutube=bool(youtube_url), language=language)
+    _log_event(recipe_id, "started", language=language)
     try:
-        if youtube_url:
-            _save_recipe(
-                Recipe(
-                    recipeId=recipe_id,
-                    status="UPLOADING",
-                    title="Downloading YouTube audio...",
-                    audioKey=audio_key,
-                )
-            )
-            media_path, source_title, canonical_url = download_youtube_audio(
-                youtube_url, AUDIO_DIR, recipe_id
-            )
-            audio_key = f"uploads/{media_path.name}"
-            _update_meta(recipe_id, {"youtubeUrl": canonical_url, "sourceTitle": source_title})
-
         if transcribe_data is None:
             if media_path is None:
-                raise ValueError("No audio/video file, YouTube link, or transcript provided.")
+                raise ValueError("No audio/video file or transcript provided.")
             _save_recipe(
                 Recipe(
                     recipeId=recipe_id,
@@ -782,17 +758,12 @@ def list_recipes(
             if status_filter and status_filter != "ALL" and r.status != status_filter:
                 continue
 
-            label = (
-                r.title
-                if r.title != "Untitled Recipe"
-                else (meta.get("sourceTitle") or r.title)
-            )
+            label = r.title
             matched_by = "recipe"
             if query:
                 recipe_haystack = " ".join(
                     [
                         label,
-                        meta.get("sourceTitle") or "",
                         *(i.name for i in r.ingredients),
                         *(i.heardAs for i in r.ingredients),
                         *(s.text for s in r.steps),
@@ -839,7 +810,6 @@ async def create_recipe(
     background_tasks: BackgroundTasks,
     media: Optional[UploadFile] = File(default=None),
     transcript: Optional[UploadFile] = File(default=None),
-    youtube_url: Optional[str] = Form(default=None),
     language: str = Form(default="auto"),
 ) -> dict[str, Any]:
     current_user = _require_user(request)
@@ -850,17 +820,10 @@ async def create_recipe(
             detail="Only English (en), Hindi (hi), and Telugu (te) are supported.",
         )
 
-    yt_clean = (youtube_url or "").strip() or None
-    if not yt_clean and media is None and transcript is None:
+    if media is None and transcript is None:
         raise HTTPException(
             status_code=400,
-            detail="Paste a YouTube link or upload an audio/video clip (or optional Transcribe JSON).",
-        )
-
-    if yt_clean and not extract_youtube_id(yt_clean):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid YouTube link. Paste a valid youtube.com/watch?v=... or youtu.be/... URL.",
+            detail="Upload an audio/video clip (or optional Transcribe JSON).",
         )
 
     recipe_id = uuid.uuid4().hex[:10]
@@ -868,10 +831,7 @@ async def create_recipe(
     audio_key = f"uploads/{recipe_id}"
     transcribe_data: Optional[dict[str, Any]] = None
 
-    if yt_clean:
-        audio_key = f"uploads/{recipe_id}.mp4"
-        _update_meta(recipe_id, {"youtubeUrl": yt_clean})
-    elif media is not None and media.filename:
+    if media is not None and media.filename:
         ext = Path(media.filename).suffix.lower()
         if ext not in ALLOWED_MEDIA_EXTENSIONS:
             raise HTTPException(
@@ -896,7 +856,7 @@ async def create_recipe(
             )
         audio_key = f"uploads/{saved_name}"
 
-    if transcript is not None and transcript.filename and not yt_clean:
+    if transcript is not None and transcript.filename:
         try:
             raw_bytes = await transcript.read()
             transcribe_data = json.loads(raw_bytes.decode("utf-8"))
@@ -913,10 +873,7 @@ async def create_recipe(
     if lang_clean in SUPPORTED_LANGUAGES:
         _update_meta(recipe_id, {"language": lang_clean})
 
-    if yt_clean:
-        init_status = "UPLOADING"
-        init_title = "Downloading YouTube audio..."
-    elif transcribe_data is None:
+    if transcribe_data is None:
         init_status = "TRANSCRIBING"
         init_title = "Transcribing audio..."
     else:
@@ -938,7 +895,6 @@ async def create_recipe(
         audio_key,
         media_path,
         transcribe_data,
-        yt_clean,
         lang_clean,
     )
     return _serialize_recipe(initial, current_user)
@@ -1108,6 +1064,89 @@ def rename_recipe(recipe_id: str, payload: RecipeRenameRequest, request: Request
     _save_recipe(recipe)
     _log_event(recipe_id, "renamed")
     return _serialize_recipe(recipe, current_user)
+
+
+@app.delete("/api/recipes/failed")
+def delete_failed_recipes(request: Request) -> dict[str, Any]:
+    """Removes all FAILED recipes owned by the authenticated user."""
+    current_user = _require_user(request)
+    deleted_ids: list[str] = []
+    for p in list(RECIPES_DIR.glob("*.json")):
+        if p.name.endswith(".meta.json"):
+            continue
+        try:
+            r = Recipe.model_validate(json.loads(p.read_text(encoding="utf-8")))
+            meta = _load_meta(r.recipeId)
+            owner_u = _recipe_owner_username(r, meta)
+            if owner_u != current_user["username"]:
+                continue
+            if r.status != "FAILED":
+                continue
+            _EPHEMERAL_RESULTS.pop(r.recipeId, None)
+            _delete_recipe_artifacts(r.recipeId)
+            deleted_ids.append(r.recipeId)
+        except Exception:
+            continue
+    _log_event("bulk", "deleted_failed", count=len(deleted_ids))
+    return {"deletedCount": len(deleted_ids), "deletedIds": deleted_ids}
+
+
+@app.post("/api/recipes/{recipe_id}/retry")
+def retry_recipe(
+    recipe_id: str,
+    background_tasks: BackgroundTasks,
+    request: Request,
+) -> dict[str, Any]:
+    """Retries a FAILED recipe owned by the authenticated user using its stored media file."""
+    current_user = _require_user(request)
+    recipe = _load_recipe(recipe_id)
+    if not _is_recipe_owner(recipe, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the recipe owner can retry this recipe.",
+        )
+    if recipe.status != "FAILED":
+        raise HTTPException(status_code=400, detail="Only failed recipes can be retried.")
+
+    meta = _load_meta(recipe_id)
+    media_path = _media_file_for(recipe)
+    lang_clean = str(recipe.language or meta.get("language") or "auto").strip().lower()
+    if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
+        lang_clean = "auto"
+
+    if media_path is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No original audio/video file is available to retry. Please re-upload.",
+        )
+
+    _update_meta(
+        recipe_id,
+        {
+            "notRecipe": False,
+            "ownerUsername": current_user["username"],
+            "ownerName": current_user["displayName"],
+        },
+    )
+    retrying = Recipe(
+        recipeId=recipe_id,
+        status="TRANSCRIBING",
+        title="Transcribing audio...",
+        audioKey=recipe.audioKey or f"uploads/{recipe_id}",
+        ownerUsername=current_user["username"],
+        ownerName=current_user["displayName"],
+    )
+    _save_recipe(retrying)
+    background_tasks.add_task(
+        _run_pipeline_sync,
+        recipe_id,
+        retrying.audioKey,
+        media_path,
+        None,
+        lang_clean,
+    )
+    _log_event(recipe_id, "retried", language=lang_clean)
+    return _serialize_recipe(retrying, current_user)
 
 
 @app.delete("/api/recipes/{recipe_id}")

@@ -205,7 +205,7 @@ def transcribe_audio_to_aws_json(
 ) -> tuple[dict[str, Any], str]:
     """
     Extracts audio chunks via ffmpeg, transcribes them with Sarvam AI (saaras:v4)
-    for English and Hindi only, and returns (transcribe_json, resolved_lang_code).
+    for English, Hindi, and Telugu, and returns (transcribe_json, resolved_lang_code).
     """
     lang = (language or "auto").strip().lower()
     if lang not in ALLOWED_LANGUAGE_CHOICES:

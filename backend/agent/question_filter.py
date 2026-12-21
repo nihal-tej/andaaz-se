@@ -57,7 +57,7 @@ _QUESTION_STARTERS = (
 _LLM_FILTER_PROMPT = """You are filtering follow-up questions for a cooking recipe app.
 Keep ONLY practical questions that help a cook clarify an ingredient amount, cooking step, timing, temperature, or audio uncertainty.
 Remove questions that are:
-- YouTube/social media chatter (subscribe, like, comment, share, channel promo, "do you like this recipe?")
+- Social media/video chatter (subscribe, like, comment, share, channel promo, "do you like this recipe?")
 - Not a real question or redundant with another question
 - Asking "how much" for a verb/action (like "mixing", "frying") instead of an actual ingredient
 

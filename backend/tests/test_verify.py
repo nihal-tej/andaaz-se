@@ -961,133 +961,132 @@ def test_boto3_fallback_rejects_echoed_json_schema(monkeypatch):
         extract_mod._extract_with_boto3_fallback("prompt", "fake-model", "ap-south-1")
 
 
-def test_youtube_media_opts_and_download_client_fallback(monkeypatch, tmp_path):
-    import sys
-    import types
-    from agent import youtube_media as ym
+def test_bedrock_video_analysis_writes_visual_notes_and_links_closest_frame(monkeypatch):
+    import json
+    from agent import video_bedrock as vb
 
-    cookie_path = tmp_path / "cookies.txt"
-    cookie_path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
-    monkeypatch.setenv("YT_PROXY", "http://127.0.0.1:8888")
+    # Pure audio WebM must NOT trigger video analysis; MP4 with 'vide' box must
+    assert vb.has_video_track_bytes(b"WEBM...A_OPUS...", ".webm", None) is False
+    assert vb.has_video_track_bytes(b"WEBM...V_VP9...", ".webm", None) is True
+    assert vb.has_video_track_bytes(b"ftypmp42...vide...", ".mp4", None) is True
+    assert vb.has_video_track_bytes(b"ftypmp42...vide...", ".mp4", False) is False
 
-    opts = ym._base_ydl_opts("android_vr", cookies_file=cookie_path)
-    assert opts["proxy"] == "http://127.0.0.1:8888"
-    assert opts["cookiefile"] == str(cookie_path)
-    assert opts["extractor_args"] == {"youtube": {"player_client": ["android_vr"]}}
+    seen_calls = []
 
-    seen_clients = []
-
-    class FakeYDL:
-        def __init__(self, ydl_opts):
-            self.ydl_opts = ydl_opts
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=False):
-            return {"title": "Aloo Snacks", "duration": 36}
-
-        def download(self, urls):
-            client = (
-                self.ydl_opts.get("extractor_args", {})
-                .get("youtube", {})
-                .get("player_client", [None])[0]
-            )
-            seen_clients.append(client)
-            if client is None:
-                raise RuntimeError("ERROR: [youtube] uo0zA96Ozu8: Sign in to confirm you're not a bot.")
-            out = tmp_path / "rec123.mp4"
-            out.write_bytes(b"fake-video-bytes")
-
-    fake_mod = types.SimpleNamespace(YoutubeDL=FakeYDL)
-    monkeypatch.setitem(sys.modules, "yt_dlp", fake_mod)
-
-    media_path, title, canonical = ym.download_youtube_media(
-        "https://youtube.com/shorts/uo0zA96Ozu8",
-        tmp_path,
-        "rec123",
-        cookies_file=cookie_path,
-    )
-    assert media_path == tmp_path / "rec123.mp4"
-    assert title == "Aloo Snacks"
-    assert canonical == "https://youtu.be/uo0zA96Ozu8"
-    assert seen_clients == [None, "android_sdkless"]
-
-
-def test_youtube_extract_info_retries_on_requested_format_not_available(monkeypatch, tmp_path):
-    import sys
-    import types
-    from agent import youtube_media as ym
-
-    seen = []
-
-    class FakeYDL:
-        def __init__(self, ydl_opts):
-            self.ydl_opts = ydl_opts
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def extract_info(self, url, download=False):
-            client = (
-                self.ydl_opts.get("extractor_args", {})
-                .get("youtube", {})
-                .get("player_client", [None])[0]
-            )
-            seen.append(client)
-            if client is None:
-                raise RuntimeError("ERROR: [youtube] uo0zA96Ozu8: Requested format is not available.")
+    class FakeVisionClient:
+        def converse(self, **kwargs):
+            seen_calls.append(kwargs)
             return {
-                "title": "Aloo Snacks",
-                "duration": 36,
-                "formats": [{"ext": "m4a", "acodec": "mp4a.40.5", "vcodec": "none"}],
+                "output": {
+                    "message": {
+                        "content": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "isCookingVideo": True,
+                                        "segments": [
+                                            {
+                                                "segmentId": 0,
+                                                "isCooking": True,
+                                                "gesture": "two-finger pinch",
+                                                "observation": "turmeric in pan",
+                                                "onScreenText": "Haldi 1/2 tsp",
+                                            },
+                                            {
+                                                "segmentId": 1,
+                                                "isCooking": True,
+                                                "gesture": "stirring with wooden spoon",
+                                                "observation": "onions turning golden",
+                                                "onScreenText": None,
+                                            },
+                                        ],
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
             }
 
-        def download(self, urls):
-            (tmp_path / "rec456.m4a").write_bytes(b"fake-m4a")
-
-    monkeypatch.setitem(sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYDL))
-    media_path, title, canonical = ym.download_youtube_media(
-        "https://youtube.com/shorts/uo0zA96Ozu8",
-        tmp_path,
-        "rec456",
+    monkeypatch.setattr(vb, "_get_bedrock_vision_client", lambda _r: FakeVisionClient())
+    transcribe_data = _make_transcribe([
+        {"id": 0, "start_time": "0.0", "end_time": "3.0", "transcript": "Add turmeric"},
+        {"id": 1, "start_time": "8.0", "end_time": "12.0", "transcript": "Fry onions"},
+    ])
+    visual_by_seg, is_cooking = vb.analyze_video_bedrock(
+        transcribe_data,
+        video_bytes=b"\x00\x00\x00\x18ftypmp42vide",
+        video_ext=".mp4",
+        frame_keys=["frames/r1/frame_600.jpg", "frames/r1/frame_8400.jpg"],
+        model_id="global.amazon.nova-2-lite-v1:0",
     )
-    assert media_path == tmp_path / "rec456.m4a"
-    assert title == "Aloo Snacks"
-    assert canonical == "https://youtu.be/uo0zA96Ozu8"
-    assert seen == [None, "android_sdkless"]
+
+    assert is_cooking is True
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["messages"][0]["content"][0]["video"]["format"] == "mp4"
+    assert "visual_note" in transcribe_data["results"]["audio_segments"][0]
+    assert "gesture: two-finger pinch" in transcribe_data["results"]["audio_segments"][0]["visual_note"]
+    assert "on-screen text: Haldi 1/2 tsp" in transcribe_data["results"]["audio_segments"][0]["visual_note"]
+    assert visual_by_seg[0].frameUrl == "frames/r1/frame_600.jpg"
+    assert visual_by_seg[1].frameUrl == "frames/r1/frame_8400.jpg"
 
 
-def test_handler_maybe_fetch_yt_cookies(monkeypatch, tmp_path):
-    from agent import handler
+def test_bedrock_video_analysis_falls_back_to_jpeg_frames_when_video_block_rejected(monkeypatch):
+    import json
+    from agent import video_bedrock as vb
 
-    class FakeBody:
-        def __init__(self, data: bytes):
-            self._data = data
+    seen_models = []
+    seen_modalities = []
 
-        def read(self) -> bytes:
-            return self._data
+    class FallbackVisionClient:
+        def converse(self, **kwargs):
+            seen_models.append(kwargs["modelId"])
+            content = kwargs["messages"][0]["content"]
+            has_vid = any("video" in blk for blk in content)
+            seen_modalities.append("video" if has_vid else "image")
+            if has_vid:
+                raise RuntimeError("ValidationException: video input unsupported")
+            return {
+                "output": {
+                    "message": {
+                        "content": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "isCookingVideo": False,
+                                        "segments": [
+                                            {
+                                                "segmentId": 0,
+                                                "isCooking": False,
+                                                "gesture": None,
+                                                "observation": "person sitting at office desk",
+                                                "onScreenText": None,
+                                            }
+                                        ],
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            }
 
-    class FakeS3Present:
-        def get_object(self, Bucket, Key):
-            assert Bucket == "my-bucket"
-            assert Key == "config/yt_cookies.txt"
-            return {"Body": FakeBody(b"# Netscape\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n")}
+    monkeypatch.setenv("VISION_MODEL_ID", "custom.vision.model-v1")
+    monkeypatch.setattr(vb, "_get_bedrock_vision_client", lambda _r: FallbackVisionClient())
 
-    class FakeS3Missing:
-        def get_object(self, Bucket, Key):
-            raise FileNotFoundError("NoSuchKey")
+    transcribe_data = _make_transcribe([
+        {"id": 0, "start_time": "1.0", "end_time": "4.0", "transcript": "Boil two cups milk"},
+    ])
+    visual_by_seg, is_cooking = vb.analyze_video_bedrock(
+        transcribe_data,
+        video_bytes=b"\x00\x00\x00\x18ftypmp42vide",
+        video_ext=".mp4",
+        frame_keys=["frames/r2/frame_1500.jpg"],
+        frame_images=[("frames/r2/frame_1500.jpg", b"fake-jpeg-bytes")],
+    )
 
-    monkeypatch.delenv("YT_COOKIES_S3_KEY", raising=False)
-    fetched = handler._maybe_fetch_yt_cookies("my-bucket", tmp_path, s3_client=FakeS3Present())
-    assert fetched is not None and fetched.is_file()
-    assert ".youtube.com" in fetched.read_text(encoding="utf-8")
-
-    missing = handler._maybe_fetch_yt_cookies("my-bucket", tmp_path, s3_client=FakeS3Missing())
-    assert missing is None
+    assert seen_modalities == ["video", "image"]
+    assert seen_models == ["custom.vision.model-v1", "custom.vision.model-v1"]
+    assert is_cooking is False
+    assert visual_by_seg[0].observation == "person sitting at office desk"
+    assert visual_by_seg[0].frameUrl == "frames/r2/frame_1500.jpg"

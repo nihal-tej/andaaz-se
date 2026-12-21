@@ -6,7 +6,6 @@ Every extracted line links back to a timestamped moment in the original audio/vi
 ## What's Built (Local Stack)
 
 - **Audio + Video + Gesture Input**:
-  - YouTube links (`<=480p mp4`, HLS and `m4a` fallback via `yt-dlp` + `deno` challenge solver).
   - Direct file upload (`M4A`, `MP3`, `WAV`, `FLAC`, `OGG`, `WebM`, `MP4`, `MOV`, up to **5 min / 25 MB**).
   - In-browser microphone recording (`MediaRecorder`) on **+ Add Recipe**.
 - **Multimodal Extraction & Verification**:
@@ -17,7 +16,7 @@ Every extracted line links back to a timestamped moment in the original audio/vi
   - Second-pass **Support Judge** (`backend/agent/judge.py`) checks whether each quote semantically supports its English claim and flags drift as `UNCLEAR`.
 - **Two-Page Web UI**:
   - **Recipes**: curated recipe search (text + voice search via Whisper), status/language filters, thumbnail cards.
-  - **+ Add Recipe**: YouTube link, file upload, browser recording, or optional Transcribe JSON.
+  - **+ Add Recipe**: file upload, browser recording, or optional Transcribe JSON.
   - **Recipe Detail**: audio/video jump buttons, gesture/keyframe evidence, **Cooking Mode** (one step per screen), **Safe Scaling** (scales only `HEARD` quantities), spoken question recitation (`speechSynthesis`), voice answers (Whisper), and privacy **Delete**.
 - **Storage Policy**:
   - Valid recipes persist in `local_data/recipes/`.

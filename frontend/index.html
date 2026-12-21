@@ -131,7 +131,7 @@
 
       <div id="discover-empty" class="card empty-state hidden">
         <h3>No matching recipes found</h3>
-        <p class="muted">Try a different keyword or add a new recipe from YouTube or a video clip.</p>
+        <p class="muted">Try a different keyword or add a new recipe from an audio or video clip.</p>
         <button type="button" class="btn btn-primary" onclick="switchPage('add')">+ Add Recipe</button>
       </div>
     </section>
@@ -139,7 +139,7 @@
     <!-- ==================== PAGE 2: ADD RECIPE ==================== -->
     <section id="add-page" class="hidden">
       <div class="card upload-card">
-        <h2>Add a Recipe from YouTube or Video</h2>
+        <h2>Add a Recipe from Audio or Video</h2>
 
         <div class="lang-row">
           <label for="language-select"><strong>Spoken Language:</strong></label>
@@ -150,18 +150,6 @@
             <option value="te">Telugu (తెలుగు)</option>
           </select>
         </div>
-
-        <form id="youtube-form" class="yt-bar">
-          <input
-            type="text"
-            id="youtube-input"
-            placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
-            required
-          />
-          <button type="submit" id="yt-btn" class="btn btn-primary">Get Recipe</button>
-        </form>
-
-        <div class="divider"><span>or upload a recipe audio / video clip</span></div>
 
         <form id="upload-form">
           <label class="file-box primary-file-box">
@@ -202,6 +190,7 @@
       <section id="history-section" class="history-bar hidden">
         <span class="history-label">Recent:</span>
         <div id="history-list" class="history-list"></div>
+        <button type="button" id="clear-failed-btn" class="btn btn-danger-ghost btn-sm history-clear-btn hidden" onclick="clearFailedRecipes()">Clear failed</button>
       </section>
     </section>
 
@@ -210,6 +199,8 @@
       <div class="detail-nav">
         <button type="button" class="btn btn-ghost" onclick="backFromDetail()">&larr; Back to Recipes</button>
         <div class="detail-actions">
+          <button type="button" id="retry-recipe-btn" class="btn btn-primary hidden" onclick="retryCurrentRecipe()">Retry</button>
+          <button type="button" id="share-recipe-btn" class="btn btn-ghost hidden" onclick="copyShareLink()">Share Link</button>
           <button type="button" id="cooking-mode-btn" class="btn btn-primary hidden" onclick="openCookingMode()">Cooking Mode</button>
           <button type="button" class="btn btn-ghost" onclick="switchPage('add')">+ Add Another Recipe</button>
           <button type="button" id="delete-recipe-btn" class="btn btn-danger-ghost" onclick="deleteCurrentRecipe()">Delete</button>
@@ -248,7 +239,10 @@
         <p id="not-recipe-text">This does not appear to be a recipe video or audio. Please upload a recipe video.</p>
       </div>
 
-      <div id="error-box" class="card error-box hidden"></div>
+      <div id="error-box" class="card error-box hidden">
+        <div id="error-text"></div>
+        <div id="error-actions" class="error-actions hidden"></div>
+      </div>
 
       <div id="questions-card" class="card questions-card hidden">
         <div class="questions-header">
@@ -311,12 +305,6 @@
         </section>
       </div>
 
-      <section id="blocked-card" class="card blocked-card hidden">
-        <h3>Blocked Items</h3>
-        <p class="muted">Items the grounding checker rejected because they could not be verified in the audio.</p>
-        <ul id="blocked-list" class="item-list"></ul>
-      </section>
-
       <section id="curated-final-card" class="card curated-final-card hidden">
         <div class="section-head">
           <div>
@@ -325,6 +313,7 @@
           </div>
           <div class="detail-actions">
             <button type="button" class="btn btn-ghost" onclick="copyCuratedRecipe()">Copy Recipe</button>
+            <button type="button" class="btn btn-ghost" onclick="downloadCuratedMarkdown()">Download .md</button>
             <button type="button" class="btn btn-primary" onclick="window.print()">Print</button>
           </div>
         </div>

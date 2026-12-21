@@ -476,7 +476,255 @@ def test_aws_mode_auth_ownership_rename_telugu_and_s3_expiry(monkeypatch):
     assert after_exp["title"] == "Irani Telugu Chai"
 
 
-def test_aws_mode_youtube_link_queues_downloads_to_s3_and_preserves_metadata(monkeypatch, tmp_path):
+def test_template_s3_lifecycle_deletes_uploaded_media_after_7_days():
+    tpl_path = Path(__file__).resolve().parents[1] / "template.yaml"
+    tpl_text = tpl_path.read_text(encoding="utf-8")
+    assert "Prefix: uploads/" in tpl_text
+    assert "Prefix: transcripts/" in tpl_text
+    assert "Prefix: frames/" in tpl_text
+    assert "VisionModelId" in tpl_text
+    assert "ExpirationInDays: 7" in tpl_text
+    assert "s3:PutObject" in tpl_text
+    assert "YtCookiesS3Key" not in tpl_text
+    assert "YtProxy" not in tpl_text
+    req_text = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
+    assert "yt-dlp" not in req_text
+
+
+def test_aws_mode_retry_and_clear_failed_recipes(monkeypatch):
+    recipes_tbl = _FakeTable("recipeId")
+    users_tbl = _FakeTable("username")
+    sessions_tbl = _FakeTable("token")
+    fake_s3 = _FakeS3()
+    invoked: list[dict[str, Any]] = []
+    fake_lambda = types.SimpleNamespace(
+        invoke=lambda FunctionName, InvocationType, Payload: invoked.append(
+            json.loads(Payload.decode("utf-8"))
+        )
+    )
+
+    monkeypatch.setenv("BUCKET_NAME", "andaaz-test-bucket")
+    monkeypatch.setenv("AGENT_FUNCTION_NAME", "andaaz-test-agent")
+    monkeypatch.setenv("ALLOWED_ORIGIN", "https://andaaz-se-lb7pve.amplify.app")
+    monkeypatch.setattr(app_mod, "_get_table", lambda: recipes_tbl)
+    monkeypatch.setattr(app_mod, "_get_users_table", lambda: users_tbl)
+    monkeypatch.setattr(app_mod, "_get_sessions_table", lambda: sessions_tbl)
+    monkeypatch.setattr(app_mod, "_get_s3", lambda: fake_s3)
+    monkeypatch.setattr(app_mod, "_get_lambda", lambda: fake_lambda)
+
+    tok_a = json.loads(
+        app_mod.lambda_handler(
+            _aws_event("POST", "/auth/register", body={"username": "alice", "password": "secret", "displayName": "Alice"}),
+            None,
+        )["body"]
+    )["token"]
+    tok_b = json.loads(
+        app_mod.lambda_handler(
+            _aws_event("POST", "/auth/register", body={"username": "bob", "password": "secret", "displayName": "Bob"}),
+            None,
+        )["body"]
+    )["token"]
+
+    rid_retry_ok = "a" * 32
+    rid_audio_fail = "b" * 32
+    rid_ready = "c" * 32
+    rid_bob_fail = "d" * 32
+
+    recipes_tbl.rows[rid_retry_ok] = Recipe(
+        recipeId=rid_retry_ok,
+        status="FAILED",
+        title="Processing failed",
+        audioKey=f"uploads/{rid_retry_ok}.mp4",
+        ownerUsername="alice",
+        ownerName="Alice",
+        errorMessage="Transient STT timeout",
+    ).to_dynamodb_item()
+    fake_s3.objects[f"uploads/{rid_retry_ok}.mp4"] = b"video-bytes"
+
+    recipes_tbl.rows[rid_audio_fail] = Recipe(
+        recipeId=rid_audio_fail,
+        status="FAILED",
+        title="Processing failed",
+        audioKey=f"uploads/{rid_audio_fail}.m4a",
+        ownerUsername="alice",
+        ownerName="Alice",
+        errorMessage="Temporary error",
+    ).to_dynamodb_item()
+    recipes_tbl.rows[rid_ready] = Recipe(
+        recipeId=rid_ready,
+        status="READY",
+        title="Masala Chai",
+        audioKey=f"uploads/{rid_ready}.m4a",
+        ownerUsername="alice",
+        ownerName="Alice",
+    ).to_dynamodb_item()
+    recipes_tbl.rows[rid_bob_fail] = Recipe(
+        recipeId=rid_bob_fail,
+        status="FAILED",
+        title="Processing failed",
+        audioKey=f"uploads/{rid_bob_fail}.mp4",
+        ownerUsername="bob",
+        ownerName="Bob",
+    ).to_dynamodb_item()
+
+    # Non-owner cannot retry
+    assert app_mod.lambda_handler(
+        _aws_event("POST", f"/recipes/{rid_retry_ok}/retry", token=tok_b), None
+    )["statusCode"] == 403
+    # READY recipe cannot be retried
+    assert app_mod.lambda_handler(
+        _aws_event("POST", f"/recipes/{rid_ready}/retry", token=tok_a), None
+    )["statusCode"] == 400
+    # Missing S3 object cannot be retried
+    assert app_mod.lambda_handler(
+        _aws_event("POST", f"/recipes/{rid_audio_fail}/retry", token=tok_a), None
+    )["statusCode"] == 400
+
+    # Owner retries failed recipe with existing S3 media -> 202 TRANSCRIBING
+    res_retry = app_mod.lambda_handler(
+        _aws_event("POST", f"/recipes/{rid_retry_ok}/retry", token=tok_a), None
+    )
+    assert res_retry["statusCode"] == 202
+    assert json.loads(res_retry["body"])["status"] == "TRANSCRIBING"
+    assert invoked[-1]["audioKey"] == f"uploads/{rid_retry_ok}.mp4"
+
+    # Owner clears failed recipes -> only Alice's remaining FAILED item is deleted
+    res_clear = app_mod.lambda_handler(
+        _aws_event("DELETE", "/recipes/failed", token=tok_a), None
+    )
+    assert res_clear["statusCode"] == 200
+    clear_body = json.loads(res_clear["body"])
+    assert clear_body["deletedCount"] == 1
+    assert clear_body["deletedIds"] == [rid_audio_fail]
+    assert rid_ready in recipes_tbl.rows
+    assert rid_bob_fail in recipes_tbl.rows
+    assert rid_retry_ok in recipes_tbl.rows
+
+    tpl_text = (Path(__file__).resolve().parents[1] / "template.yaml").read_text(encoding="utf-8")
+    assert "Path: /recipes/failed" in tpl_text
+    assert "Path: /recipes/{id}/retry" in tpl_text
+
+
+def test_local_mode_retry_and_clear_failed_recipes(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    import api.local_app as local_mod
+
+    data_dir, recipes_dir, audio_dir, frames_dir = _setup_isolated_auth_files(tmp_path, monkeypatch)
+    monkeypatch.setattr(local_mod, "DATA_DIR", data_dir)
+    monkeypatch.setattr(local_mod, "RECIPES_DIR", recipes_dir)
+    monkeypatch.setattr(local_mod, "AUDIO_DIR", audio_dir)
+    monkeypatch.setattr(local_mod, "FRAMES_DIR", frames_dir)
+    local_mod._EPHEMERAL_RESULTS.clear()
+
+    queued: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(local_mod, "_run_pipeline_sync", lambda *args: queued.append(args))
+
+    client = TestClient(app_mod.app)
+    client.cookies.clear()
+    tok_a = client.post("/api/auth/register", json={"username": "alice", "password": "secret", "displayName": "Alice"}).json()["token"]
+    tok_b = client.post("/api/auth/register", json={"username": "bob", "password": "secret", "displayName": "Bob"}).json()["token"]
+    client.cookies.clear()
+
+    (audio_dir / "loc-audio-fail.mp4").write_bytes(b"fake-mp4")
+    local_mod._save_recipe(
+        Recipe(
+            recipeId="loc-audio-fail",
+            status="FAILED",
+            title="Processing failed",
+            audioKey="uploads/loc-audio-fail.mp4",
+            ownerUsername="alice",
+            ownerName="Alice",
+        )
+    )
+    local_mod._save_recipe(
+        Recipe(
+            recipeId="loc-other-fail",
+            status="FAILED",
+            title="Processing failed",
+            audioKey="uploads/loc-other-fail.mp4",
+            ownerUsername="alice",
+            ownerName="Alice",
+        )
+    )
+    local_mod._save_recipe(
+        Recipe(
+            recipeId="loc-bob-fail",
+            status="FAILED",
+            title="Processing failed",
+            audioKey="uploads/loc-bob-fail.mp4",
+            ownerUsername="bob",
+            ownerName="Bob",
+        )
+    )
+
+    assert client.post("/api/recipes/loc-audio-fail/retry", headers={"Authorization": f"Bearer {tok_b}"}).status_code == 403
+    r_retry = client.post("/api/recipes/loc-audio-fail/retry", headers={"Authorization": f"Bearer {tok_a}"})
+    assert r_retry.status_code == 200
+    assert r_retry.json()["status"] == "TRANSCRIBING"
+    assert len(queued) == 1 and queued[0][0] == "loc-audio-fail"
+
+    r_clear = client.delete("/api/recipes/failed", headers={"Authorization": f"Bearer {tok_a}"})
+    assert r_clear.status_code == 200
+    assert r_clear.json()["deletedIds"] == ["loc-other-fail"]
+    assert client.get("/api/recipes/loc-bob-fail", headers={"Authorization": f"Bearer {tok_b}"}).status_code == 200
+
+
+def test_blocked_items_kept_in_storage_but_hidden_from_api(monkeypatch):
+    from agent.schema import BlockedItem
+
+    recipes_tbl = _FakeTable("recipeId")
+    users_tbl = _FakeTable("username")
+    sessions_tbl = _FakeTable("token")
+    fake_s3 = _FakeS3()
+
+    monkeypatch.setenv("BUCKET_NAME", "andaaz-test-bucket")
+    monkeypatch.setattr(app_mod, "_get_table", lambda: recipes_tbl)
+    monkeypatch.setattr(app_mod, "_get_users_table", lambda: users_tbl)
+    monkeypatch.setattr(app_mod, "_get_sessions_table", lambda: sessions_tbl)
+    monkeypatch.setattr(app_mod, "_get_s3", lambda: fake_s3)
+
+    tok_a = json.loads(
+        app_mod.lambda_handler(
+            _aws_event("POST", "/auth/register", body={"username": "alice", "password": "secret", "displayName": "Alice"}),
+            None,
+        )["body"]
+    )["token"]
+
+    rid = "e" * 32
+    recipes_tbl.rows[rid] = Recipe(
+        recipeId=rid,
+        status="READY",
+        title="Dal Tadka",
+        audioKey=f"uploads/{rid}.m4a",
+        ownerUsername="alice",
+        ownerName="Alice",
+        blocked=[
+            BlockedItem(
+                itemType="ingredient",
+                name="ghee",
+                quote="घी",
+                reason="quote 'घी' not found in segment 3",
+            )
+        ],
+    ).to_dynamodb_item()
+
+    res = app_mod.lambda_handler(_aws_event("GET", f"/recipes/{rid}", token=tok_a), None)
+    assert res["statusCode"] == 200
+    payload = json.loads(res["body"])
+    assert "blocked" not in payload
+    # Storage record retains blocked items intact
+    assert len(recipes_tbl.rows[rid]["blocked"]) == 1
+    assert recipes_tbl.rows[rid]["blocked"][0]["name"] == "ghee"
+
+    root = Path(__file__).resolve().parents[2]
+    for name in ("index.html", "app.js", "styles.css"):
+        assert "blocked" not in (root / "frontend" / name).read_text(encoding="utf-8").lower()
+
+
+def test_aws_mode_video_vision_thumbnails_presigned_urls_and_guard2_mismatch(monkeypatch):
+    from agent.schema import Step, VisualEvidence
+
     recipes_tbl = _FakeTable("recipeId")
     users_tbl = _FakeTable("username")
     sessions_tbl = _FakeTable("token")
@@ -503,71 +751,88 @@ def test_aws_mode_youtube_link_queues_downloads_to_s3_and_preserves_metadata(mon
     monkeypatch.setattr(agent_handler, "_get_table", lambda *a: recipes_tbl)
     monkeypatch.setattr(agent_handler, "_get_s3", lambda: fake_s3)
 
-    reg = json.loads(
+    tok_a = json.loads(
         app_mod.lambda_handler(
-            _aws_event("POST", "/auth/register", body={"username": "chef", "password": "secret", "displayName": "Chef"}),
+            _aws_event("POST", "/auth/register", body={"username": "alice", "password": "secret", "displayName": "Alice"}),
             None,
         )["body"]
-    )
-    tok = reg["token"]
+    )["token"]
 
-    # Invalid URL rejected cleanly
-    bad_yt = app_mod.lambda_handler(
-        _aws_event("POST", "/recipes", body={"youtubeUrl": "https://example.com/video", "language": "en"}, token=tok),
+    # 1) Create video recipe -> receives presigned frame upload info
+    res_create = app_mod.lambda_handler(
+        _aws_event("POST", "/recipes", body={"filename": "halwa.mp4", "sizeBytes": 2048, "language": "en", "hasVideo": True}, token=tok_a),
         None,
     )
-    assert bad_yt["statusCode"] == 400
+    assert res_create["statusCode"] == 201
+    created = json.loads(res_create["body"])
+    rid = created["recipeId"]
+    assert created["frameUploadUrl"] == "https://andaaz-test-bucket.s3.ap-south-1.amazonaws.com"
+    assert created["frameKeyPrefix"] == f"frames/{rid}/"
 
-    # Valid YouTube link queues AgentFunction immediately
-    res_yt = app_mod.lambda_handler(
-        _aws_event("POST", "/recipes", body={"youtubeUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "language": "en"}, token=tok),
+    frame_1 = f"frames/{rid}/frame_500.jpg"
+    frame_2 = f"frames/{rid}/frame_4500.jpg"
+    fake_s3.objects[created["audioKey"]] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42vide"
+    fake_s3.objects[frame_1] = b"jpeg-1"
+    fake_s3.objects[frame_2] = b"jpeg-2"
+
+    # 2) Trigger process with frameKeys -> passed to AgentFunction
+    res_proc = app_mod.lambda_handler(
+        _aws_event(
+            "POST",
+            f"/recipes/{rid}/process",
+            body={"language": "en", "hasVideo": True, "frameKeys": [frame_1, frame_2, "frames/evil/hack.jpg"]},
+            token=tok_a,
+        ),
         None,
     )
-    assert res_yt["statusCode"] == 202
-    yt_body = json.loads(res_yt["body"])
-    rid = yt_body["recipeId"]
-    assert yt_body["youtubeUrl"] == "https://youtu.be/dQw4w9WgXcQ"
-    assert len(invoked) == 1
-    assert invoked[0]["youtubeUrl"] == "https://youtu.be/dQw4w9WgXcQ"
+    assert res_proc["statusCode"] == 202
+    assert invoked[0]["hasVideo"] is True
+    assert invoked[0]["frameKeys"] == [frame_1, frame_2]
 
-    # Mock AgentFunction downloading YouTube video -> S3 upload -> STT -> extraction -> READY
-    def _fake_download(url, out_dir, rec_id, **_kwargs):
-        out_file = Path(out_dir) / f"{rec_id}.mp4"
-        out_file.write_bytes(b"fake-yt-mp4")
-        return out_file, "Grandma Crispy Dosa", "https://youtu.be/dQw4w9WgXcQ"
-
-    monkeypatch.setattr(agent_handler, "download_youtube_media", _fake_download)
     monkeypatch.setattr(
         agent_handler,
         "_transcribe_audio_cloud",
         lambda **kwargs: (
             {
                 "results": {
-                    "transcripts": [{"transcript": "spread one ladle batter on hot pan"}],
+                    "transcripts": [{"transcript": "heat two tablespoons ghee and roast carrots in pan"}],
                     "audio_segments": [
-                        {"id": 0, "start_time": "0.0", "end_time": "3.0", "transcript": "spread one ladle batter on hot pan", "items": [0, 1]},
+                        {"id": 0, "start_time": "0.0", "end_time": "4.0", "transcript": "heat two tablespoons ghee", "items": [0, 1]},
+                        {"id": 1, "start_time": "4.0", "end_time": "8.0", "transcript": "roast carrots in pan", "items": [2, 3]},
                     ],
                     "items": [
-                        {"start_time": "0.0", "end_time": "1.0", "alternatives": [{"confidence": "0.95", "content": "one"}], "type": "pronunciation"},
-                        {"start_time": "1.1", "end_time": "2.0", "alternatives": [{"confidence": "0.95", "content": "ladle"}], "type": "pronunciation"},
+                        {"start_time": "0.0", "end_time": "1.0", "alternatives": [{"confidence": "0.95", "content": "two"}], "type": "pronunciation"},
+                        {"start_time": "1.1", "end_time": "2.0", "alternatives": [{"confidence": "0.95", "content": "ghee"}], "type": "pronunciation"},
+                        {"start_time": "4.1", "end_time": "5.0", "alternatives": [{"confidence": "0.95", "content": "roast"}], "type": "pronunciation"},
+                        {"start_time": "5.1", "end_time": "6.0", "alternatives": [{"confidence": "0.95", "content": "carrots"}], "type": "pronunciation"},
                     ],
                 }
             },
             "en",
-            3.0,
+            8.0,
             "sarvam",
         ),
     )
+
+    def _fake_vision(transcribe_data, **kwargs):
+        transcribe_data["results"]["audio_segments"][0]["visual_note"] = "gesture: pouring ghee; seen: steel pan"
+        return {
+            0: VisualEvidence(frameTime="0.50", gesture="pouring ghee", observation="steel pan", frameUrl=frame_1),
+            1: VisualEvidence(frameTime="4.50", gesture="stirring with spatula", observation="grated carrots", frameUrl=frame_2),
+        }, True
+
+    monkeypatch.setattr(agent_handler, "analyze_video_bedrock", _fake_vision)
     monkeypatch.setattr(
         agent_handler,
         "extract_and_verify",
-        lambda *a, **kw: types.SimpleNamespace(
+        lambda t_data, **kw: types.SimpleNamespace(
             recipe=Recipe(
                 recipeId=rid,
                 status="READY",
-                title="Crispy Dosa",
-                audioKey=f"uploads/{rid}.mp4",
-                ingredients=[Ingredient(name="batter", quantity="1 ladle", heardAs="one ladle batter", segmentId=0, start="0.0", state="HEARD")],
+                title="Gajar Halwa",
+                audioKey=created["audioKey"],
+                ingredients=[Ingredient(name="ghee", quantity="2 tbsp", heardAs="two tablespoons ghee", segmentId=0, start="0.0", state="HEARD")],
+                steps=[Step(text="Roast carrots in pan.", quote="roast carrots in pan", segmentId=1, start="4.0", state="HEARD")],
             )
         ),
     )
@@ -581,24 +846,49 @@ def test_aws_mode_youtube_link_queues_downloads_to_s3_and_preserves_metadata(mon
 
     out = agent_handler.lambda_handler(invoked[0], None)
     assert out["status"] == "READY"
-    assert fake_s3.objects[f"uploads/{rid}.mp4"] == b"fake-yt-mp4"
 
-    fetched = json.loads(
-        app_mod.lambda_handler(_aws_event("GET", f"/recipes/{rid}", token=tok), None)["body"]
+    # List endpoint exposes presigned thumbnailUrl; detail exposes presigned frameUrl
+    listed = json.loads(app_mod.lambda_handler(_aws_event("GET", "/recipes", token=tok_a), None)["body"])
+    assert len(listed) == 1
+    assert listed[0]["thumbnailUrl"].startswith(f"https://andaaz-test-bucket.s3.ap-south-1.amazonaws.com/{frame_1}")
+
+    detail = json.loads(app_mod.lambda_handler(_aws_event("GET", f"/recipes/{rid}", token=tok_a), None)["body"])
+    assert detail["ingredients"][0]["visualEvidence"]["gesture"] == "pouring ghee"
+    assert detail["ingredients"][0]["visualEvidence"]["frameUrl"].startswith(f"https://andaaz-test-bucket.s3.ap-south-1.amazonaws.com/{frame_1}")
+    assert detail["steps"][0]["visualEvidence"]["frameUrl"].startswith(f"https://andaaz-test-bucket.s3.ap-south-1.amazonaws.com/{frame_2}")
+
+    # Delete removes media AND frame keys from S3
+    assert app_mod.lambda_handler(_aws_event("DELETE", f"/recipes/{rid}", token=tok_a), None)["statusCode"] == 200
+    assert frame_1 not in fake_s3.objects
+    assert frame_2 not in fake_s3.objects
+
+    # 3) Guard 2 audio/video mismatch rejects & cleans up frames
+    rid2 = "f" * 32
+    audio_key2 = f"uploads/{rid2}.mp4"
+    frame_bad = f"frames/{rid2}/frame_500.jpg"
+    fake_s3.objects[audio_key2] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42vide"
+    fake_s3.objects[frame_bad] = b"jpeg-bad"
+    recipes_tbl.rows[rid2] = Recipe(
+        recipeId=rid2,
+        status="TRANSCRIBING",
+        title="Transcribing audio...",
+        audioKey=audio_key2,
+        ownerUsername="alice",
+        ownerName="Alice",
+    ).to_dynamodb_item()
+    recipes_tbl.rows[rid2]["hasVideo"] = True
+    recipes_tbl.rows[rid2]["frameKeys"] = [frame_bad]
+
+    monkeypatch.setattr(
+        agent_handler,
+        "analyze_video_bedrock",
+        lambda *a, **kw: ({0: VisualEvidence(frameTime="0.50", observation="street traffic", frameUrl=frame_bad)}, False),
     )
-    assert fetched["youtubeUrl"] == "https://youtu.be/dQw4w9WgXcQ"
-    assert fetched["sourceTitle"] == "Grandma Crispy Dosa"
-    assert fetched["hasAudio"] is True
-    assert fetched["mediaType"] == "video"
-    assert fetched["ownerUsername"] == "chef"
-
-
-def test_template_s3_lifecycle_deletes_uploaded_media_after_7_days():
-    tpl_path = Path(__file__).resolve().parents[1] / "template.yaml"
-    tpl_text = tpl_path.read_text(encoding="utf-8")
-    assert "Prefix: uploads/" in tpl_text
-    assert "Prefix: transcripts/" in tpl_text
-    assert "ExpirationInDays: 7" in tpl_text
-    assert "s3:PutObject" in tpl_text
-    req_text = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
-    assert "yt-dlp" in req_text
+    mismatch_out = agent_handler.lambda_handler(
+        {"recipeId": rid2, "audioKey": audio_key2, "language": "en", "hasVideo": True, "frameKeys": [frame_bad]},
+        None,
+    )
+    assert mismatch_out["status"] == "FAILED"
+    assert mismatch_out["notRecipe"] is True
+    assert "mismatch" in recipes_tbl.rows[rid2]["errorMessage"].lower()
+    assert frame_bad not in fake_s3.objects

@@ -388,8 +388,6 @@ class Recipe(BaseModel):
     curatedRecipe: Optional[dict[str, Any]] = None
     language: Optional[str] = None
     languageLabel: Optional[str] = None
-    youtubeUrl: Optional[str] = None
-    sourceTitle: Optional[str] = None
     ownerUsername: Optional[str] = None
     ownerName: Optional[str] = None
     errorMessage: Optional[str] = None

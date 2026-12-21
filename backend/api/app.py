@@ -26,7 +26,6 @@ from agent.stt_api import (
     translate_with_sarvam,
 )
 from agent.verify import apply_family_answer
-from agent.youtube_media import extract_youtube_id
 from api.auth_local import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SEC,
@@ -74,6 +73,7 @@ AWS_MEDIA_FORMATS: dict[str, str] = {
     ".mp4": "mp4",
 }
 _GROQ_ALLOWED_EXTS = {".m4a", ".mp3", ".wav", ".flac", ".ogg", ".webm", ".mp4"}
+AWS_VIDEO_EXTENSIONS = {".mp4", ".webm"}
 _RECIPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _MAX_VOICE_CLIP_BYTES = 2 * 1024 * 1024
 _MAX_TRANSLATE_CHARS = 1000
@@ -371,37 +371,52 @@ def _serialize_aws_recipe(
         recipe.curatedRecipe = None
 
     data = recipe.model_dump(mode="json")
+    data.pop("blocked", None)  # Kept in DynamoDB storage only; never exposed to users
 
     audio_url: Optional[str] = None
     has_audio = False
     media_expired = False
     media_type: Optional[str] = None
     ext = Path(recipe.audioKey).suffix.lower() if recipe.audioKey else ""
+    bucket = os.environ.get("BUCKET_NAME", "")
+    s3 = _get_s3() if bucket else None
 
-    if include_playback_url and recipe.audioKey and ext in AWS_MEDIA_FORMATS:
-        bucket = os.environ.get("BUCKET_NAME", "")
-        if bucket:
-            s3 = _get_s3()
-            try:
-                s3.head_object(Bucket=bucket, Key=recipe.audioKey)
-                audio_url = s3.generate_presigned_url(
-                    "get_object",
-                    Params={"Bucket": bucket, "Key": recipe.audioKey},
-                    ExpiresIn=_playback_ttl(),
-                )
-                has_audio = True
-                media_type = "video" if ext == ".mp4" else "audio"
-            except ClientError:
-                has_audio = False
-                if recipe.status in {"READY", "NEEDS_ANSWERS"}:
-                    media_expired = True
+    if include_playback_url and recipe.audioKey and ext in AWS_MEDIA_FORMATS and s3 is not None:
+        try:
+            s3.head_object(Bucket=bucket, Key=recipe.audioKey)
+            audio_url = s3.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": recipe.audioKey},
+                ExpiresIn=_playback_ttl(),
+            )
+            has_audio = True
+            has_video_flag = item.get("hasVideo")
+            if ext == ".mp4" or (ext == ".webm" and has_video_flag is True):
+                media_type = "video"
+            else:
+                media_type = "audio"
+        except ClientError:
+            has_audio = False
+            if recipe.status in {"READY", "NEEDS_ANSWERS"}:
+                media_expired = True
+
+    if include_playback_url:
+        for coll_key in ("ingredients", "steps"):
+            for entry in data.get(coll_key) or []:
+                ev = entry.get("visualEvidence") if isinstance(entry, dict) else None
+                if not isinstance(ev, dict):
+                    continue
+                fkey = str(ev.get("frameUrl") or "")
+                if fkey.startswith("frames/"):
+                    if media_expired or not bucket or s3 is None:
+                        ev["frameUrl"] = None
+                    else:
+                        ev["frameUrl"] = _presign_frame_url(s3, bucket, fkey)
 
     data["hasAudio"] = has_audio
     data["audioUrl"] = audio_url
     data["mediaType"] = media_type
     data["mediaExpired"] = media_expired
-    data["youtubeUrl"] = recipe.youtubeUrl or item.get("youtubeUrl")
-    data["sourceTitle"] = recipe.sourceTitle or item.get("sourceTitle")
     data["notRecipe"] = bool(item.get("notRecipe", False))
     data["ownerUsername"] = owner_u
     data["ownerName"] = str(owner_n) if owner_n else None
@@ -427,12 +442,58 @@ def _resolve_upload_extension(body: dict[str, Any]) -> str:
     return ext
 
 
+def _clean_frame_keys(raw_keys: Any, recipe_id: str) -> list[str]:
+    if not isinstance(raw_keys, list):
+        return []
+    pat = re.compile(rf"^frames/{re.escape(recipe_id)}/frame_\d+\.jpg$")
+    cleaned: list[str] = []
+    for k in raw_keys:
+        if isinstance(k, str) and pat.fullmatch(k.strip()) and k.strip() not in cleaned:
+            cleaned.append(k.strip())
+        if len(cleaned) >= 8:
+            break
+    return cleaned
+
+
+def _presign_frame_url(s3: Any, bucket: str, frame_key: str) -> Optional[str]:
+    if not bucket or not frame_key or not frame_key.startswith("frames/"):
+        return None
+    try:
+        return s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": frame_key},
+            ExpiresIn=_playback_ttl(),
+        )
+    except Exception:
+        return None
+
+
+def _collect_frame_keys_from_item(item: dict[str, Any], rid: str) -> set[str]:
+    keys: set[str] = set()
+    for fk in item.get("frameKeys") or []:
+        if isinstance(fk, str) and fk.startswith(f"frames/{rid}/"):
+            keys.add(fk)
+    tk = item.get("thumbnailKey")
+    if isinstance(tk, str) and tk.startswith(f"frames/{rid}/"):
+        keys.add(tk)
+    for coll in ("ingredients", "steps"):
+        for entry in item.get(coll) or []:
+            if isinstance(entry, dict):
+                ev = entry.get("visualEvidence")
+                if isinstance(ev, dict):
+                    fu = ev.get("frameUrl")
+                    if isinstance(fu, str) and fu.startswith(f"frames/{rid}/"):
+                        keys.add(fu)
+    return keys
+
+
 def _invoke_agent_async(
     recipe_id: str,
     audio_key: str,
     lang_choice: str,
     *,
-    youtube_url: Optional[str] = None,
+    has_video: Optional[bool] = None,
+    frame_keys: Optional[list[str]] = None,
 ) -> None:
     agent_fn = os.environ.get("AGENT_FUNCTION_NAME", "").strip()
     if not agent_fn:
@@ -443,8 +504,10 @@ def _invoke_agent_async(
         "audioKey": audio_key,
         "language": lang_choice,
     }
-    if youtube_url:
-        payload["youtubeUrl"] = youtube_url
+    if has_video is not None:
+        payload["hasVideo"] = bool(has_video)
+    if frame_keys:
+        payload["frameKeys"] = list(frame_keys)
     _get_lambda().invoke(
         FunctionName=agent_fn,
         InvocationType="Event",
@@ -606,6 +669,9 @@ def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
 
     recipe_matches: list[dict[str, Any]] = []
     owner_matches: list[dict[str, Any]] = []
+    bucket = os.environ.get("BUCKET_NAME", "")
+    s3 = _get_s3() if bucket else None
+    now_ts = time.time()
 
     for item in _scan_recent_recipe_items():
         try:
@@ -632,17 +698,12 @@ def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
         if status_filter and status_filter != "ALL" and r.status != status_filter:
             continue
 
-        label = (
-            r.title
-            if r.title != "Untitled Recipe"
-            else (r.sourceTitle or str(item.get("sourceTitle") or "") or r.title)
-        )
+        label = r.title
         matched_by = "recipe"
         if query:
             recipe_haystack = " ".join(
                 [
                     label,
-                    r.sourceTitle or str(item.get("sourceTitle") or ""),
                     *(i.name for i in r.ingredients),
                     *(i.heardAs for i in r.ingredients),
                     *(s.text for s in r.steps),
@@ -657,6 +718,21 @@ def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
             else:
                 continue
 
+        thumb_key = next(
+            (i.visualEvidence.frameUrl for i in r.ingredients if i.visualEvidence and i.visualEvidence.frameUrl),
+            None,
+        ) or next(
+            (s.visualEvidence.frameUrl for s in r.steps if s.visualEvidence and s.visualEvidence.frameUrl),
+            None,
+        ) or (str(item.get("thumbnailKey")) if item.get("thumbnailKey") else None)
+        created_at = item.get("createdAt")
+        media_expired = bool(created_at and (now_ts - float(created_at)) >= (7 * 86400))
+        thumb_url = (
+            _presign_frame_url(s3, bucket, thumb_key)
+            if thumb_key and not not_recipe and not media_expired and s3 is not None
+            else None
+        )
+
         card = {
             "recipeId": r.recipeId,
             "title": label,
@@ -665,7 +741,7 @@ def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
             "ingredientCount": len(r.ingredients),
             "stepCount": len(r.steps),
             "previewIngredients": [i.name for i in r.ingredients[:4]],
-            "thumbnailUrl": None,
+            "thumbnailUrl": thumb_url,
             "language": lang_code,
             "languageLabel": SUPPORTED_LANGUAGES.get(lang_code) if lang_code else None,
             "notRecipe": not_recipe,
@@ -710,66 +786,6 @@ def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[s
             "Only English (en), Hindi (hi), Telugu (te), or auto are supported.",
         )
 
-    yt_raw = str(body.get("youtubeUrl") or "").strip()
-    if yt_raw:
-        vid = extract_youtube_id(yt_raw)
-        if not vid:
-            return _error_response(
-                event,
-                400,
-                "Invalid YouTube link. Paste a valid youtube.com/watch?v=... or youtu.be/... URL.",
-            )
-        canonical_url = f"https://youtu.be/{vid}"
-        recipe_id = uuid.uuid4().hex
-        audio_key = f"uploads/{recipe_id}.mp4"
-        table = _get_table()
-        initial = Recipe(
-            recipeId=recipe_id,
-            status="UPLOADING",
-            title="Downloading YouTube audio...",
-            audioKey=audio_key,
-            language=lang_clean if lang_clean in SUPPORTED_LANGUAGES else None,
-            languageLabel=SUPPORTED_LANGUAGES.get(lang_clean) if lang_clean in SUPPORTED_LANGUAGES else None,
-            youtubeUrl=canonical_url,
-            ownerUsername=current_user["username"],
-            ownerName=current_user["displayName"],
-        )
-        now = int(time.time())
-        ddb_item = initial.to_dynamodb_item()
-        ddb_item["notRecipe"] = False
-        ddb_item["createdAt"] = now
-        ddb_item["updatedAt"] = now
-        table.put_item(Item=ddb_item)
-
-        try:
-            _invoke_agent_async(
-                recipe_id, audio_key, lang_clean, youtube_url=canonical_url
-            )
-        except Exception as exc:
-            _log_event(recipe_id, "youtube_agent_invoke_failed", errorType=type(exc).__name__)
-            failed = Recipe(
-                recipeId=recipe_id,
-                status="FAILED",
-                title="Processing failed",
-                audioKey=audio_key,
-                youtubeUrl=canonical_url,
-                ownerUsername=current_user["username"],
-                ownerName=current_user["displayName"],
-                errorMessage="Could not start YouTube recipe processing job.",
-            )
-            ddb_failed = failed.to_dynamodb_item()
-            ddb_failed["createdAt"] = now
-            ddb_failed["updatedAt"] = int(time.time())
-            table.put_item(Item=ddb_failed)
-            return _error_response(event, 502, "Could not start YouTube recipe processing job.")
-
-        _log_event(recipe_id, "youtube_queued", language=lang_clean)
-        return _json_response(
-            event,
-            202,
-            _serialize_aws_recipe(ddb_item, current_user=current_user, include_playback_url=False),
-        )
-
     try:
         ext = _resolve_upload_extension(body)
     except ValueError as exc:
@@ -807,33 +823,49 @@ def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[s
     ddb_item["notRecipe"] = False
     ddb_item["createdAt"] = now
     ddb_item["updatedAt"] = now
+    has_video_flag = body.get("hasVideo")
+    if isinstance(has_video_flag, bool):
+        ddb_item["hasVideo"] = has_video_flag
     table.put_item(Item=ddb_item)
 
-    presigned = _get_s3().generate_presigned_post(
+    s3 = _get_s3()
+    presigned = s3.generate_presigned_post(
         Bucket=bucket,
         Key=audio_key,
         Conditions=[["content-length-range", 1, max_bytes]],
         ExpiresIn=_upload_ttl(),
     )
+    frame_upload_url: Optional[str] = None
+    frame_upload_fields: Optional[dict[str, Any]] = None
+    if ext in AWS_VIDEO_EXTENSIONS and has_video_flag is not False:
+        frame_presigned = s3.generate_presigned_post(
+            Bucket=bucket,
+            Key=f"frames/{recipe_id}/${{filename}}",
+            Conditions=[["content-length-range", 1, 512 * 1024]],
+            ExpiresIn=_upload_ttl(),
+        )
+        frame_upload_url = frame_presigned["url"]
+        frame_upload_fields = frame_presigned["fields"]
 
     _log_event(recipe_id, "created", ext=ext, language=lang_clean)
-    return _json_response(
-        event,
-        201,
-        {
-            "recipeId": recipe_id,
-            "status": "UPLOADING",
-            "title": "Uploading audio...",
-            "audioKey": audio_key,
-            "uploadUrl": presigned["url"],
-            "uploadFields": presigned["fields"],
-            "maxUploadBytes": max_bytes,
-            "allowedExtensions": sorted(_allowed_aws_extensions()),
-            "ownerUsername": current_user["username"],
-            "ownerName": current_user["displayName"],
-            "isOwner": True,
-        },
-    )
+    resp_payload: dict[str, Any] = {
+        "recipeId": recipe_id,
+        "status": "UPLOADING",
+        "title": "Uploading audio...",
+        "audioKey": audio_key,
+        "uploadUrl": presigned["url"],
+        "uploadFields": presigned["fields"],
+        "maxUploadBytes": max_bytes,
+        "allowedExtensions": sorted(_allowed_aws_extensions()),
+        "ownerUsername": current_user["username"],
+        "ownerName": current_user["displayName"],
+        "isOwner": True,
+    }
+    if frame_upload_url and frame_upload_fields:
+        resp_payload["frameUploadUrl"] = frame_upload_url
+        resp_payload["frameUploadFields"] = frame_upload_fields
+        resp_payload["frameKeyPrefix"] = f"frames/{recipe_id}/"
+    return _json_response(event, 201, resp_payload)
 
 
 def _handle_process_recipe(
@@ -908,6 +940,12 @@ def _handle_process_recipe(
         )
 
     use_aws_transcribe = os.environ.get("TRANSCRIPTION_MODE", "").strip().lower() == "transcribe"
+    has_video: Optional[bool] = (
+        bool(body["hasVideo"])
+        if isinstance(body.get("hasVideo"), bool)
+        else (bool(item["hasVideo"]) if isinstance(item.get("hasVideo"), bool) else None)
+    )
+    frame_keys = _clean_frame_keys(body.get("frameKeys"), recipe_id)
     now = int(time.time())
     update_expr = "SET #st = :st, #ti = :ti, updatedAt = :ts"
     expr_names = {"#st": "status", "#ti": "title"}
@@ -921,6 +959,12 @@ def _handle_process_recipe(
         expr_names["#lg"] = "language"
         expr_vals[":lg"] = lang_choice
         expr_vals[":ll"] = SUPPORTED_LANGUAGES[lang_choice]
+    if has_video is not None:
+        update_expr += ", hasVideo = :hv"
+        expr_vals[":hv"] = has_video
+    if frame_keys:
+        update_expr += ", frameKeys = :fk"
+        expr_vals[":fk"] = frame_keys
 
     # Persist TRANSCRIBING before async invocation so fast completions are never overwritten
     table.update_item(
@@ -947,7 +991,13 @@ def _handle_process_recipe(
         _log_event(recipe_id, "transcribe_started", sizeBytes=content_length, language=lang_choice)
     else:
         try:
-            _invoke_agent_async(recipe_id, audio_key, lang_choice)
+            _invoke_agent_async(
+                recipe_id,
+                audio_key,
+                lang_choice,
+                has_video=has_video,
+                frame_keys=frame_keys,
+            )
         except Exception as exc:
             _log_event(recipe_id, "agent_invoke_failed", errorType=type(exc).__name__)
             failed = Recipe(
@@ -1029,8 +1079,9 @@ def _handle_rename_recipe(
         "createdAt",
         "ownerUsername",
         "ownerName",
-        "youtubeUrl",
-        "sourceTitle",
+        "thumbnailKey",
+        "frameKeys",
+        "hasVideo",
     ):
         if item.get(copy_key) is not None and ddb_item.get(copy_key) is None:
             ddb_item[copy_key] = item[copy_key]
@@ -1079,8 +1130,6 @@ def _handle_submit_answer(
         updated.languageLabel = SUPPORTED_LANGUAGES.get(lang_code)
     updated.ownerUsername = updated.ownerUsername or item.get("ownerUsername")
     updated.ownerName = updated.ownerName or item.get("ownerName")
-    updated.youtubeUrl = updated.youtubeUrl or item.get("youtubeUrl")
-    updated.sourceTitle = updated.sourceTitle or item.get("sourceTitle")
     updated.curatedRecipe = _build_curated_recipe(
         updated,
         use_llm=(updated.status == "READY"),
@@ -1092,8 +1141,9 @@ def _handle_submit_answer(
         if updated.languageLabel:
             ddb_item["languageLabel"] = updated.languageLabel
     ddb_item["notRecipe"] = bool(item.get("notRecipe", False))
-    if item.get("createdAt") is not None:
-        ddb_item["createdAt"] = item["createdAt"]
+    for copy_key in ("createdAt", "thumbnailKey", "frameKeys", "hasVideo"):
+        if item.get(copy_key) is not None:
+            ddb_item[copy_key] = item[copy_key]
     ddb_item["updatedAt"] = int(time.time())
     table.put_item(Item=ddb_item)
 
@@ -1102,6 +1152,151 @@ def _handle_submit_answer(
         event,
         200,
         _serialize_aws_recipe(ddb_item, current_user=current_user, include_playback_url=True),
+    )
+
+
+def _handle_delete_failed_recipes(event: dict[str, Any]) -> dict[str, Any]:
+    current_user, auth_err = _require_user(event)
+    if auth_err is not None or current_user is None:
+        return auth_err  # type: ignore[return-value]
+
+    bucket = os.environ.get("BUCKET_NAME", "")
+    s3 = _get_s3() if bucket else None
+    table = _get_table()
+    deleted_ids: list[str] = []
+
+    for item in _scan_recent_recipe_items(limit=500):
+        owner_u = _item_owner_username(item)
+        if owner_u != current_user["username"]:
+            continue
+        if str(item.get("status") or "").upper() != "FAILED":
+            continue
+        rid = str(item.get("recipeId") or "")
+        if not rid or not _RECIPE_ID_RE.fullmatch(rid):
+            continue
+        if s3 and bucket:
+            keys_to_delete = {f"transcripts/{rid}.json"}
+            audio_key = str(item.get("audioKey") or "")
+            if audio_key.startswith(f"uploads/{rid}"):
+                keys_to_delete.add(audio_key)
+            keys_to_delete.update(_collect_frame_keys_from_item(item, rid))
+            for key in keys_to_delete:
+                try:
+                    s3.delete_object(Bucket=bucket, Key=key)
+                except ClientError:
+                    pass
+        table.delete_item(Key={"recipeId": rid})
+        deleted_ids.append(rid)
+
+    _log_event("bulk", "deleted_failed", count=len(deleted_ids))
+    return _json_response(
+        event,
+        200,
+        {"deletedCount": len(deleted_ids), "deletedIds": deleted_ids},
+    )
+
+
+def _handle_retry_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
+    current_user, auth_err = _require_user(event)
+    if auth_err is not None or current_user is None:
+        return auth_err  # type: ignore[return-value]
+
+    item, item_err = _load_owned_recipe_item(event, recipe_id, current_user)
+    if item_err is not None or item is None:
+        return item_err  # type: ignore[return-value]
+
+    if str(item.get("status") or "").upper() != "FAILED":
+        return _error_response(event, 400, "Only failed recipes can be retried.")
+
+    lang_clean = str(item.get("language") or "auto").strip().lower()
+    if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
+        lang_clean = "auto"
+    audio_key = str(item.get("audioKey") or f"uploads/{recipe_id}.mp4")
+    created_at = item.get("createdAt")
+    now = int(time.time())
+    table = _get_table()
+
+    # Retry using the existing uploaded S3 media object
+    bucket = os.environ.get("BUCKET_NAME", "")
+    ext = Path(audio_key).suffix.lower()
+    if not bucket or ext not in _allowed_aws_extensions():
+        return _error_response(
+            event, 400, "No original audio/video file is available to retry. Please re-upload."
+        )
+    try:
+        _get_s3().head_object(Bucket=bucket, Key=audio_key)
+    except ClientError:
+        return _error_response(
+            event, 400, "Original audio/video file is no longer in S3. Please re-upload."
+        )
+
+    retrying = Recipe(
+        recipeId=recipe_id,
+        status="TRANSCRIBING",
+        title="Transcribing audio...",
+        audioKey=audio_key,
+        language=lang_clean if lang_clean in SUPPORTED_LANGUAGES else None,
+        languageLabel=SUPPORTED_LANGUAGES.get(lang_clean) if lang_clean in SUPPORTED_LANGUAGES else None,
+        ownerUsername=current_user["username"],
+        ownerName=current_user["displayName"],
+    )
+    ddb_item = retrying.to_dynamodb_item()
+    ddb_item["notRecipe"] = False
+    for copy_key in ("createdAt", "frameKeys", "hasVideo", "thumbnailKey"):
+        if item.get(copy_key) is not None:
+            ddb_item[copy_key] = item[copy_key]
+    ddb_item["updatedAt"] = now
+    table.put_item(Item=ddb_item)
+
+    has_video_retry = bool(item["hasVideo"]) if isinstance(item.get("hasVideo"), bool) else None
+    frame_keys_retry = _clean_frame_keys(item.get("frameKeys"), recipe_id)
+
+    use_aws_transcribe = os.environ.get("TRANSCRIPTION_MODE", "").strip().lower() == "transcribe"
+    if use_aws_transcribe:
+        try:
+            _start_transcribe_job(
+                recipe_id=recipe_id,
+                bucket=bucket,
+                audio_key=audio_key,
+                media_format=AWS_MEDIA_FORMATS[ext],
+                lang_choice=lang_clean,
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code", "") != "ConflictException":
+                return _error_response(event, 502, "Could not restart transcription job.")
+    else:
+        try:
+            _invoke_agent_async(
+                recipe_id,
+                audio_key,
+                lang_clean,
+                has_video=has_video_retry,
+                frame_keys=frame_keys_retry,
+            )
+        except Exception as exc:
+            _log_event(recipe_id, "retry_agent_failed", errorType=type(exc).__name__)
+            failed = Recipe(
+                recipeId=recipe_id,
+                status="FAILED",
+                title="Processing failed",
+                audioKey=audio_key,
+                ownerUsername=current_user["username"],
+                ownerName=current_user["displayName"],
+                errorMessage="Could not restart audio processing job.",
+            )
+            ddb_failed = failed.to_dynamodb_item()
+            ddb_failed["notRecipe"] = False
+            if created_at is not None:
+                ddb_failed["createdAt"] = created_at
+            ddb_failed["updatedAt"] = int(time.time())
+            table.put_item(Item=ddb_failed)
+            return _error_response(event, 502, "Could not restart audio processing job.")
+
+    _log_event(recipe_id, "audio_retried", language=lang_clean)
+    return _json_response(
+        event,
+        202,
+        _serialize_aws_recipe(ddb_item, current_user=current_user, include_playback_url=False),
     )
 
 
@@ -1121,6 +1316,7 @@ def _handle_delete_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, An
         audio_key = str(item.get("audioKey") or "")
         if audio_key.startswith(f"uploads/{recipe_id}"):
             keys_to_delete.add(audio_key)
+        keys_to_delete.update(_collect_frame_keys_from_item(item, recipe_id))
         for key in keys_to_delete:
             try:
                 s3.delete_object(Bucket=bucket, Key=key)
@@ -1283,6 +1479,8 @@ def _handle_health(event: dict[str, Any]) -> dict[str, Any]:
             "mode": "aws",
             "provider": "bedrock",
             "model": os.environ.get("MODEL_ID", DEFAULT_MODEL_ID),
+            "visionModel": os.environ.get("VISION_MODEL_ID", "").strip()
+            or os.environ.get("MODEL_ID", DEFAULT_MODEL_ID),
             "sttProvider": stt_provider,
             "translationProvider": "sarvam" if os.environ.get("SARVAM_API_KEY", "").strip() else "bedrock",
             "languages": [c.strip() for c in raw_langs.split(",") if c.strip()],
@@ -1352,6 +1550,13 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         except Exception:
             return _error_response(event, 400, "Invalid JSON request body.")
         return _handle_create_recipe(event, body)
+
+    if method == "DELETE" and path == "/recipes/failed":
+        return _handle_delete_failed_recipes(event)
+
+    m_retry = re.fullmatch(r"/recipes/([^/]+)/retry", path)
+    if method == "POST" and m_retry:
+        return _handle_retry_recipe(event, m_retry.group(1))
 
     m_process = re.fullmatch(r"/recipes/([^/]+)/process", path)
     if method == "POST" and m_process:
