@@ -60,6 +60,7 @@ _TRANSCRIBE_CLIENT = None
 
 
 def _get_s3():
+    """Returns a cached S3 client."""
     global _S3_CLIENT
     if _S3_CLIENT is None:
         _S3_CLIENT = boto3.client("s3", region_name=os.environ.get("AWS_REGION", AWS_REGION))
@@ -67,6 +68,7 @@ def _get_s3():
 
 
 def _get_table(table_name: Optional[str] = None):
+    """Returns a cached DynamoDB Recipes Table resource."""
     global _DDB_TABLE
     name = table_name or os.environ.get("TABLE_NAME", TABLE_NAME)
     if _DDB_TABLE is None or _DDB_TABLE.name != name:
@@ -75,6 +77,7 @@ def _get_table(table_name: Optional[str] = None):
 
 
 def _get_transcribe():
+    """Returns a cached Amazon Transcribe client."""
     global _TRANSCRIBE_CLIENT
     if _TRANSCRIBE_CLIENT is None:
         _TRANSCRIBE_CLIENT = boto3.client("transcribe", region_name=os.environ.get("AWS_REGION", AWS_REGION))
@@ -88,6 +91,7 @@ def _log_event(recipe_id: str, stage: str, **fields: Any) -> None:
 
 
 def _extract_recipe_id(job_name: str) -> Optional[str]:
+    """Extracts and validates the 32-hex-char recipeId from a Transcribe job name."""
     if not job_name:
         return None
     candidate = job_name[len(JOB_PREFIX) :] if job_name.startswith(JOB_PREFIX) else job_name
@@ -95,6 +99,7 @@ def _extract_recipe_id(job_name: str) -> Optional[str]:
 
 
 def _estimate_duration_sec(transcribe_data: dict[str, Any]) -> float:
+    """Estimates total media duration in seconds from Transcribe segment or word timestamps."""
     results = transcribe_data.get("results") or {}
     max_end = 0.0
     for seg in results.get("audio_segments") or []:
@@ -119,6 +124,7 @@ def _build_curated_recipe(
     region_name: str = DEFAULT_REGION,
     use_llm: bool = False,
 ) -> Optional[dict[str, Any]]:
+    """Builds the polished curatedRecipe summary via Bedrock or deterministic fallback."""
     return generate_curated_recipe(
         recipe,
         model_id=model_id,
@@ -134,6 +140,7 @@ def _transcribe_audio_cloud(
     audio_key: str,
     lang_choice: str,
 ) -> tuple[dict[str, Any], Optional[str], float, str]:
+    """Downloads uploaded S3 media, runs Sarvam/Groq STT, and archives Transcribe JSON to S3."""
     s3 = _get_s3()
     obj = s3.get_object(Bucket=bucket, Key=audio_key)
     audio_bytes = obj["Body"].read()
@@ -179,6 +186,7 @@ def _resolve_transcribe_language(
     fallback_lang: Optional[str],
     job_info: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
+    """Maps Amazon Transcribe language metadata into our supported short codes (`en`/`hi`/`te`)."""
     results = transcribe_data.get("results") or {}
     lang_code = results.get("language_code")
     if not lang_code:
@@ -197,6 +205,7 @@ def _resolve_transcribe_language(
 
 
 def _parse_s3_uri_in_bucket(uri: str, expected_bucket: str) -> Optional[str]:
+    """Extracts an object key from an `s3://` or HTTPS S3 URL if it belongs to `expected_bucket`."""
     parsed = urlparse(uri)
     if parsed.scheme == "s3" and parsed.netloc == expected_bucket:
         return parsed.path.lstrip("/")
@@ -214,6 +223,7 @@ def _load_aws_transcribe_json(
     recipe_id: str,
     job_name: str,
 ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    """Loads completed Amazon Transcribe output JSON from S3 for EventBridge jobs."""
     s3 = _get_s3()
     expected_key = f"transcripts/{recipe_id}.json"
     job_info: Optional[dict[str, Any]] = None
@@ -235,6 +245,7 @@ def _load_aws_transcribe_json(
 
 
 def _delete_s3_keys(bucket: str, keys: list[str]) -> None:
+    """Best-effort cleanup of temporary S3 objects (e.g. rejected keyframe images)."""
     if not bucket or not keys:
         return
     s3 = _get_s3()
@@ -248,6 +259,7 @@ def _delete_s3_keys(bucket: str, keys: list[str]) -> None:
 
 
 def _first_thumbnail_key(recipe: Recipe, fallback_keys: list[str]) -> Optional[str]:
+    """Returns the first visual evidence frame key, or falls back to the first uploaded keyframe."""
     for ing in recipe.ingredients:
         if ing.visualEvidence and ing.visualEvidence.frameUrl:
             return ing.visualEvidence.frameUrl
@@ -273,6 +285,7 @@ def _save_recipe_item(
     region_name: str = DEFAULT_REGION,
     use_curate_llm: bool = False,
 ) -> None:
+    """Persists a verified or failed Recipe record with metadata into DynamoDB."""
     if language:
         recipe.language = language
         recipe.languageLabel = SUPPORTED_LANGUAGES.get(language)
@@ -308,6 +321,7 @@ def _save_recipe_item(
 
 
 def _update_stage(table: Any, recipe_id: str, status: str, title: str) -> None:
+    """Updates recipe status and progress title in DynamoDB for UI polling."""
     table.update_item(
         Key={"recipeId": recipe_id},
         UpdateExpression="SET #st = :st, #ti = :ti, updatedAt = :ts",

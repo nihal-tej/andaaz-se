@@ -63,6 +63,7 @@ def _sanitize_segment_text(text: str) -> str:
 
 
 def _format_segments_for_prompt(segments: list[TranscriptSegment]) -> str:
+    """Serializes segments into a bounded <transcript_data> block for prompt injection defense."""
     lines = ["<transcript_data>"]
     total_chars = 0
     for seg in segments:
@@ -82,8 +83,8 @@ def _format_segments_for_prompt(segments: list[TranscriptSegment]) -> str:
     return "\n".join(lines)
 
 
-def _extract_json_object(raw_text: str) -> str:
-    """Extracts the JSON object from raw model text even if wrapped in fences or prose."""
+def extract_json_object(raw_text: str) -> str:
+    """Extracts the first JSON object from raw model text even if wrapped in fences or prose."""
     text = raw_text.strip()
     if text.startswith("{") and text.endswith("}"):
         return text
@@ -100,7 +101,11 @@ def _extract_json_object(raw_text: str) -> str:
     return text
 
 
+_extract_json_object = extract_json_object
+
+
 def _get_bedrock_config() -> Any:
+    """Returns botocore Config tuned so Pass 1 + 1 retry stay within Lambda timeout."""
     from botocore.config import Config
 
     # Two passes (Pass 1 + max 1 retry) stay safely within the 120s Lambda timeout
@@ -112,6 +117,7 @@ def _get_bedrock_config() -> Any:
 
 
 def _get_bedrock_client(region_name: str) -> Any:
+    """Returns a cached bedrock-runtime client per AWS region."""
     client = _BEDROCK_CLIENTS.get(region_name)
     if client is None:
         import boto3
@@ -184,6 +190,7 @@ def _extract_with_strands(
     model_id: str,
     region_name: str,
 ) -> DraftRecipe:
+    """Runs Bedrock extraction via Strands structured output with a bounded call hook."""
     from strands import Agent
     from strands.models import BedrockModel
 
@@ -324,6 +331,7 @@ def call_extractor(
 # ---------------------------------------------------------------------------
 
 def _safe_start_float(start: str) -> float:
+    """Parses a string timestamp into seconds for chronological sorting."""
     try:
         return float(start)
     except (TypeError, ValueError):
@@ -347,6 +355,7 @@ def _sort_steps_preserving_targets(recipe: Recipe) -> None:
 
 
 def _to_blocked_item(rejected: RejectedItem) -> BlockedItem:
+    """Converts a rejected draft item into a stored BlockedItem audit record."""
     raw = rejected.raw_item or {}
     label = str(raw.get("name") or raw.get("text") or "Unnamed item").strip()
     quote = raw.get("heardAs") or raw.get("quote")
@@ -365,6 +374,7 @@ def _append_unverified_questions(
     rejected_items: list[RejectedItem],
     existing_q_keys: set[str],
 ) -> None:
+    """Moves persistently rejected items to `recipe.blocked` and asks cook-friendly confirmation questions."""
     for still_bad in rejected_items:
         recipe.blocked.append(_to_blocked_item(still_bad))
         label = (

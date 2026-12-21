@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import mimetypes
 import os
 import shutil
@@ -34,6 +33,7 @@ _SARVAM_LANG_CODES = {
 
 
 def get_audio_duration(media_path: Path) -> float | None:
+    """Returns media duration in seconds via `ffprobe`, or None if unavailable."""
     if not shutil.which("ffprobe"):
         return None
     proc = subprocess.run(
@@ -60,6 +60,7 @@ def get_audio_duration(media_path: Path) -> float | None:
 
 
 def _get_sarvam_api_key() -> str:
+    """Reads `SARVAM_API_KEY` from the environment or raises a clear setup error."""
     key = os.environ.get("SARVAM_API_KEY", "").strip()
     if not key:
         raise RuntimeError(
@@ -123,6 +124,7 @@ def _call_sarvam_stt(
     api_key: str,
     mode: str = "transcribe",
 ) -> dict[str, Any]:
+    """Uploads one <=25s WAV chunk to Sarvam REST STT with retries on transient network errors."""
     lang_code = _SARVAM_LANG_CODES.get(language, "unknown")
     mime = mimetypes.guess_type(str(audio_path))[0] or "audio/wav"
     model = os.environ.get("SARVAM_STT_MODEL", "saaras:v4")
@@ -160,6 +162,7 @@ def _call_sarvam_stt(
 
 
 def _resolve_lang(detected_raw: str, requested: str) -> str:
+    """Normalizes Sarvam detected/requested language codes to `en`, `hi`, or `te`."""
     if requested in SUPPORTED_LANGUAGES:
         return requested
     base = (detected_raw or "").strip().lower().split("-")[0]

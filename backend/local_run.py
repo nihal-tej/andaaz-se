@@ -172,6 +172,7 @@ def run_injection_benchmark() -> bool:
 
 
 def _load_transcript(path_str: str) -> dict:
+    """Loads and validates a JSON transcript file from disk."""
     path = Path(path_str)
     try:
         raw = path.read_text(encoding="utf-8")
@@ -190,6 +191,7 @@ def _load_transcript(path_str: str) -> dict:
 
 
 def _resolve_provider_and_model(args: argparse.Namespace) -> tuple[str, str]:
+    """Resolves active provider (`bedrock` or `ollama`) and model ID from CLI flags/env."""
     provider = (args.provider or os.environ.get("MODEL_PROVIDER", DEFAULT_PROVIDER)).lower()
     os.environ["MODEL_PROVIDER"] = provider
 
@@ -204,6 +206,7 @@ def _resolve_provider_and_model(args: argparse.Namespace) -> tuple[str, str]:
 
 
 def main() -> None:
+    """CLI entrypoint for running Andaaz Se extraction and verification locally."""
     parser = argparse.ArgumentParser(description="Run Andaaz Se extraction & verification locally.")
     parser.add_argument("transcript", nargs="?", help="Path to Amazon Transcribe JSON file.")
     parser.add_argument("--model", action="store_true", help="Call live LLM extraction (Bedrock or Ollama).")

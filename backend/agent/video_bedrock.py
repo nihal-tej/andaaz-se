@@ -4,12 +4,9 @@ import json
 import logging
 import os
 import re
-from pathlib import Path
 from typing import Any, Optional
 
-from botocore.config import Config
-
-from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION
+from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION, extract_json_object
 from agent.schema import Recipe, VisualEvidence
 
 logger = logging.getLogger(__name__)
@@ -57,9 +54,11 @@ Rules:
 
 
 def _get_bedrock_vision_client(region_name: str) -> Any:
+    """Returns a cached bedrock-runtime client configured with a longer timeout for video input."""
     client = _BEDROCK_VISION_CLIENTS.get(region_name)
     if client is None:
         import boto3
+        from botocore.config import Config
 
         client = boto3.client(
             "bedrock-runtime",
@@ -74,21 +73,8 @@ def _get_bedrock_vision_client(region_name: str) -> Any:
     return client
 
 
-def _extract_json_object(raw_text: str) -> str:
-    text = raw_text.strip()
-    if text.startswith("{") and text.endswith("}"):
-        return text
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL)
-    if fenced:
-        return fenced.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
-
-
-def _clean_field(val: Any) -> Optional[str]:
+def clean_vision_field(val: Any) -> Optional[str]:
+    """Normalizes optional VLM text fields and strips null-like placeholder strings."""
     if not val:
         return None
     text = " ".join(str(val).split()).strip()
@@ -97,7 +83,8 @@ def _clean_field(val: Any) -> Optional[str]:
     return text[:220]
 
 
-def _parse_bool_optional(val: Any) -> Optional[bool]:
+def parse_optional_bool(val: Any) -> Optional[bool]:
+    """Coerces booleans or boolean strings from VLM JSON into True/False/None."""
     if isinstance(val, bool):
         return val
     if isinstance(val, str):
@@ -109,14 +96,16 @@ def _parse_bool_optional(val: Any) -> Optional[bool]:
     return None
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
+def safe_nonneg_float(val: Any, default: float = 0.0) -> float:
+    """Parses a numeric timestamp into a non-negative float."""
     try:
         return max(0.0, float(val))
     except (TypeError, ValueError):
         return default
 
 
-def _pick_evenly(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+def pick_evenly(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Selects up to `limit` evenly spaced items across a list of segments."""
     if len(items) <= limit:
         return items
     if limit <= 1:
@@ -154,11 +143,13 @@ def has_video_track_bytes(
 
 
 def _parse_frame_ms(frame_key: str) -> Optional[int]:
+    """Extracts the millisecond timestamp from a `frame_<ms>.jpg` S3 key."""
     m = _FRAME_MS_RE.search(frame_key or "")
     return int(m.group(1)) if m else None
 
 
 def _closest_frame_key(sample_sec: float, frame_keys: list[str]) -> Optional[str]:
+    """Matches a segment sample timestamp to the nearest uploaded JPEG frame key."""
     if not frame_keys:
         return None
     target_ms = int(round(max(0.0, sample_sec) * 1000))
@@ -178,11 +169,12 @@ def _closest_frame_key(sample_sec: float, frame_keys: list[str]) -> Optional[str
 
 
 def _build_segment_prompt_text(chosen_segments: list[dict[str, Any]]) -> str:
+    """Formats sampled transcript segment time windows into the VLM analysis prompt."""
     lines = ["Transcript time windows to describe visually:"]
     for seg in chosen_segments:
         seg_id = int(seg.get("id", 0))
-        start_s = _safe_float(seg.get("start_time"))
-        end_s = max(start_s, _safe_float(seg.get("end_time"), start_s))
+        start_s = safe_nonneg_float(seg.get("start_time"))
+        end_s = max(start_s, safe_nonneg_float(seg.get("end_time"), start_s))
         txt = " ".join(str(seg.get("transcript") or "").split()).strip()[:240]
         lines.append(f"[segmentId={seg_id}, time={start_s:.1f}s-{end_s:.1f}s] {txt}")
     return f"{_BEDROCK_VIDEO_PROMPT}\n\n" + "\n".join(lines)
@@ -193,8 +185,9 @@ def _parse_bedrock_video_response(
     chosen_segments: list[dict[str, Any]],
     frame_keys: list[str],
 ) -> tuple[dict[int, VisualEvidence], Optional[bool]]:
-    parsed: dict[str, Any] = json.loads(_extract_json_object(raw_json_text or "{}"))
-    top_is_cooking = _parse_bool_optional(parsed.get("isCookingVideo"))
+    """Attaches parsed VLM visual notes onto transcript segments and builds VisualEvidence objects."""
+    parsed: dict[str, Any] = json.loads(extract_json_object(raw_json_text or "{}"))
+    top_is_cooking = parse_optional_bool(parsed.get("isCookingVideo"))
 
     raw_seg_items = parsed.get("segments") or []
     by_id: dict[int, dict[str, Any]] = {}
@@ -208,7 +201,7 @@ def _parse_bedrock_video_response(
             except (TypeError, ValueError):
                 continue
             by_id[sid] = entry
-            vote = _parse_bool_optional(entry.get("isCooking"))
+            vote = parse_optional_bool(entry.get("isCooking"))
             if vote is not None:
                 cooking_votes.append(vote)
 
@@ -221,11 +214,11 @@ def _parse_bedrock_video_response(
         if seg_id < 0:
             continue
 
-        sample_sec = _safe_float(seg.get("start_time")) + 0.5
+        sample_sec = safe_nonneg_float(seg.get("start_time")) + 0.5
         entry = by_id.get(seg_id) or {}
-        gesture = _clean_field(entry.get("gesture"))
-        observation = _clean_field(entry.get("observation"))
-        on_screen_text = _clean_field(entry.get("onScreenText"))
+        gesture = clean_vision_field(entry.get("gesture"))
+        observation = clean_vision_field(entry.get("observation"))
+        on_screen_text = clean_vision_field(entry.get("onScreenText"))
 
         note_parts = []
         if gesture:
@@ -302,7 +295,7 @@ def analyze_video_bedrock(
     if not has_track and not clean_images:
         return {}, None
 
-    chosen = _pick_evenly(
+    chosen = pick_evenly(
         [s for s in audio_segments if isinstance(s, dict)],
         max_frames,
     )

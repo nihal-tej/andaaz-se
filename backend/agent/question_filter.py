@@ -8,7 +8,7 @@ import re
 from typing import Any, Callable, Optional
 
 from agent import extract as _extract_mod
-from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION
+from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION, extract_json_object
 from agent.schema import FollowUpQuestion, Recipe
 from agent.verify import normalize_text
 
@@ -65,21 +65,8 @@ Return ONLY valid JSON:
 {"relevant": boolean, "reason": string}"""
 
 
-def _extract_json_object(raw_text: str) -> str:
-    text = raw_text.strip()
-    if text.startswith("{") and text.endswith("}"):
-        return text
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL)
-    if fenced:
-        return fenced.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
-
-
 def _base_ingredient_key(name: str) -> str:
+    """Normalizes ingredient names (stripping purpose suffixes and plurals) for deduplication."""
     cleaned = _PURPOSE_SUFFIX_RE.sub("", name or "").strip()
     norm = normalize_text(cleaned)
     words = []
@@ -93,6 +80,7 @@ def _base_ingredient_key(name: str) -> str:
 
 
 def _looks_like_question(text: str) -> bool:
+    """Returns True when `text` reads like a real question rather than a statement."""
     low = text.strip().lower()
     if len(low) < 10:
         return False
@@ -108,6 +96,7 @@ def _deterministic_drop_reason(
     seen_target_keys: set[tuple[str, int]],
     seen_ing_bases: set[str],
 ) -> Optional[str]:
+    """Returns a drop reason string for noise, action-verbs, or duplicate questions, else None."""
     low = (q.text or "").strip().lower()
     norm = normalize_text(q.text)
 
@@ -154,6 +143,7 @@ def _llm_is_relevant(
     ingredient_names: list[str],
     model_id: str,
 ) -> bool:
+    """Uses local Ollama to check whether an untargeted freeform question is recipe-relevant."""
     import httpx
     import ollama
 
@@ -178,7 +168,7 @@ def _llm_is_relevant(
     )
     msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
     content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
-    parsed: dict[str, Any] = json.loads(_extract_json_object(content or "{}"))
+    parsed: dict[str, Any] = json.loads(extract_json_object(content or "{}"))
     return bool(parsed.get("relevant", True))
 
 
@@ -189,6 +179,7 @@ def _llm_is_relevant_bedrock(
     model_id: str,
     region_name: str,
 ) -> bool:
+    """Uses Bedrock Converse to check whether an untargeted freeform question is recipe-relevant."""
     client = _extract_mod._get_bedrock_client(region_name)
     user_prompt = (
         f"Recipe: {recipe_title}\n"
@@ -205,7 +196,7 @@ def _llm_is_relevant_bedrock(
     content = "\n".join(
         b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
     )
-    parsed: dict[str, Any] = json.loads(_extract_json_object(content or "{}"))
+    parsed: dict[str, Any] = json.loads(extract_json_object(content or "{}"))
     return bool(parsed.get("relevant", True))
 
 

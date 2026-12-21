@@ -4,7 +4,6 @@ import json
 import logging
 import mimetypes
 import os
-import re
 import shutil
 import tempfile
 import time
@@ -30,7 +29,10 @@ from agent.extract import (
 from agent.judge import run_support_judge
 from agent.question_filter import filter_relevant_questions
 from agent.schema import AnswerSubmission, Recipe
-from agent.stt_api import translate_with_sarvam as _cloud_translate_with_sarvam
+from agent.stt_api import (
+    extract_transcript_text,
+    translate_with_sarvam as _cloud_translate_with_sarvam,
+)
 from agent.verify import apply_family_answer
 from api.auth_local import (
     SESSION_COOKIE_NAME,
@@ -118,27 +120,32 @@ _TRANSLATION_CACHE: dict[tuple[str, str], str] = {}
 
 
 class TranslateRequest(BaseModel):
+    """Payload for `POST /api/translate`."""
     text: str
     targetLang: str = "en"
     force: bool = False
 
 
 class RecipeRenameRequest(BaseModel):
+    """Payload for `PATCH /api/recipes/{id}`."""
     title: str
 
 
 class AuthRegisterRequest(BaseModel):
+    """Payload for `POST /api/auth/register`."""
     username: str
     password: str
     displayName: Optional[str] = None
 
 
 class AuthLoginRequest(BaseModel):
+    """Payload for `POST /api/auth/login`."""
     username: str
     password: str
 
 
 def _extract_session_token(request: Request) -> Optional[str]:
+    """Reads session token from `Authorization: Bearer` header or `andaaz_session` cookie."""
     auth_header = request.headers.get("authorization") or ""
     if auth_header.lower().startswith("bearer "):
         tok = auth_header[7:].strip()
@@ -148,10 +155,12 @@ def _extract_session_token(request: Request) -> Optional[str]:
 
 
 def _get_current_user(request: Request) -> Optional[dict[str, str]]:
+    """Returns the currently authenticated local user, or None if unauthenticated."""
     return get_session_user(_extract_session_token(request))
 
 
 def _require_user(request: Request) -> dict[str, str]:
+    """Requires an authenticated local user or raises HTTP 401."""
     user = _get_current_user(request)
     if user is None:
         raise HTTPException(status_code=401, detail="Please log in to continue.")
@@ -159,6 +168,7 @@ def _require_user(request: Request) -> dict[str, str]:
 
 
 def _set_session_cookie(response: Response, token: str) -> None:
+    """Attaches the HTTP-only session cookie to an auth response."""
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -170,10 +180,12 @@ def _set_session_cookie(response: Response, token: str) -> None:
 
 
 def _clear_session_cookie(response: Response) -> None:
+    """Clears the session cookie on logout."""
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
 
 
 def _recipe_owner_username(recipe: Recipe, meta: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Resolves the recipe owner's username from the Recipe model or sidecar `.meta.json`."""
     if recipe.ownerUsername:
         return recipe.ownerUsername
     m = meta if meta is not None else _load_meta(recipe.recipeId)
@@ -182,6 +194,7 @@ def _recipe_owner_username(recipe: Recipe, meta: Optional[dict[str, Any]] = None
 
 
 def _is_recipe_owner(recipe: Recipe, user: Optional[dict[str, str]], meta: Optional[dict[str, Any]] = None) -> bool:
+    """Returns True when `user` owns `recipe`."""
     if not user:
         return False
     owner_u = _recipe_owner_username(recipe, meta)
@@ -189,6 +202,7 @@ def _is_recipe_owner(recipe: Recipe, user: Optional[dict[str, str]], meta: Optio
 
 
 def _can_view_recipe(recipe: Recipe, user: Optional[dict[str, str]], meta: Optional[dict[str, Any]] = None) -> bool:
+    """Enforces visibility: owners see all own recipes; others only see READY non-rejected ones."""
     if _is_recipe_owner(recipe, user, meta):
         return True
     m = meta if meta is not None else _load_meta(recipe.recipeId)
@@ -214,20 +228,24 @@ _prune_expired_media()
 
 
 def _recipe_path(recipe_id: str) -> Path:
+    """Returns path to `local_data/recipes/{recipe_id}.json`."""
     return RECIPES_DIR / f"{recipe_id}.json"
 
 
 def _meta_path(recipe_id: str) -> Path:
+    """Returns path to `local_data/recipes/{recipe_id}.meta.json`."""
     return RECIPES_DIR / f"{recipe_id}.meta.json"
 
 
 def _save_meta(recipe_id: str, meta: dict[str, Any]) -> None:
+    """Persists sidecar recipe metadata JSON to disk."""
     _meta_path(recipe_id).write_text(
         json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
 
 def _load_meta(recipe_id: str) -> dict[str, Any]:
+    """Loads sidecar metadata JSON for `recipe_id`, returning `{}` if absent."""
     path = _meta_path(recipe_id)
     if not path.is_file():
         return {}
@@ -238,6 +256,7 @@ def _load_meta(recipe_id: str) -> dict[str, Any]:
 
 
 def _update_meta(recipe_id: str, updates: dict[str, Any]) -> None:
+    """Merges `updates` into sidecar `.meta.json` for `recipe_id`."""
     meta = _load_meta(recipe_id)
     meta.update(updates)
     _save_meta(recipe_id, meta)
@@ -248,6 +267,7 @@ def _build_curated_recipe(
     *,
     use_llm: bool = False,
 ) -> Optional[dict[str, Any]]:
+    """Generates curated final recipe summary using configured LLM provider or fallback."""
     return generate_curated_recipe(
         recipe,
         model_id=MODEL_ID,
@@ -274,6 +294,7 @@ def _sync_recipe_display_fields(recipe: Recipe) -> Recipe:
 
 
 def _save_recipe(recipe: Recipe) -> None:
+    """Syncs display/owner/curated fields and writes the recipe JSON file."""
     _sync_recipe_display_fields(recipe)
     _recipe_path(recipe.recipeId).write_text(
         json.dumps(recipe.model_dump(mode="json"), indent=2, ensure_ascii=False),
@@ -282,6 +303,7 @@ def _save_recipe(recipe: Recipe) -> None:
 
 
 def _load_recipe(recipe_id: str) -> Recipe:
+    """Loads and validates a local recipe JSON file or raises HTTP 404."""
     path = _recipe_path(recipe_id)
     if not path.is_file():
         raise HTTPException(status_code=404, detail=f"Recipe '{recipe_id}' not found.")
@@ -289,6 +311,7 @@ def _load_recipe(recipe_id: str) -> Recipe:
 
 
 def _media_file_for(recipe: Recipe) -> Optional[Path]:
+    """Resolves the local uploaded audio/video path for `recipe`, or None if missing/expired."""
     if not recipe.audioKey:
         return None
     candidate = AUDIO_DIR / Path(recipe.audioKey).name
@@ -296,22 +319,10 @@ def _media_file_for(recipe: Recipe) -> Optional[Path]:
 
 
 def _media_type_for(path: Optional[Path]) -> Optional[str]:
+    """Classifies a local media file as `'video'` or `'audio'` by extension."""
     if path is None:
         return None
     return "video" if path.suffix.lower() in VIDEO_EXTENSIONS else "audio"
-
-
-def _extract_transcript_text(transcribe_data: dict[str, Any]) -> str:
-    results = transcribe_data.get("results") or {}
-    parts: list[str] = []
-    for t in results.get("transcripts") or []:
-        if isinstance(t, dict) and t.get("transcript"):
-            parts.append(str(t["transcript"]))
-    if not parts:
-        for seg in results.get("audio_segments") or []:
-            if isinstance(seg, dict) and seg.get("transcript"):
-                parts.append(str(seg["transcript"]))
-    return " ".join(parts).strip()
 
 
 def _delete_recipe_artifacts(recipe_id: str, media_path: Optional[Path] = None) -> None:
@@ -333,6 +344,7 @@ def _save_not_recipe(
     detail: str = NOT_RECIPE_MESSAGE,
     media_path: Optional[Path] = None,
 ) -> None:
+    """Deletes stored files for rejected non-recipes and holds the result ephemerally for polling."""
     meta = _load_meta(recipe_id)
     lang_code = meta.get("language")
     failed = Recipe(
@@ -366,6 +378,7 @@ def _save_failed_ephemeral(
     detail: str,
     media_path: Optional[Path] = None,
 ) -> None:
+    """Deletes failed upload artifacts and stores error details ephemerally for the UI poll."""
     meta = _load_meta(recipe_id)
     lang_code = meta.get("language")
     failed = Recipe(
@@ -393,6 +406,7 @@ def _save_failed_ephemeral(
 
 
 async def _save_upload_chunked(upload: UploadFile, dest: Path) -> None:
+    """Streams an uploaded file to disk while enforcing `MAX_MEDIA_BYTES`."""
     written = 0
     try:
         with dest.open("wb") as fh:
@@ -410,6 +424,7 @@ async def _save_upload_chunked(upload: UploadFile, dest: Path) -> None:
 
 
 def _serialize_recipe(recipe: Recipe, current_user: Optional[dict[str, str]] = None) -> dict[str, Any]:
+    """Serializes a local recipe for the API, omitting internal `blocked` items."""
     data = recipe.model_dump(mode="json")
     data.pop("blocked", None)  # Kept in local JSON storage only; never exposed to users
     meta = _load_meta(recipe.recipeId)
@@ -446,6 +461,7 @@ def _run_pipeline_sync(
     transcribe_data: Optional[dict[str, Any]],
     language: str = "auto",
 ) -> None:
+    """Executes the local STT -> VLM frames -> LLM extraction -> verifier -> judge -> curate flow."""
     t0 = time.monotonic()
     _log_event(recipe_id, "started", language=language)
     try:
@@ -466,7 +482,7 @@ def _run_pipeline_sync(
             _update_meta(recipe_id, {"language": resolved_lang})
 
         # Guard 1: Reject silent / music-only / near-empty clips before calling the LLM
-        full_text = _extract_transcript_text(transcribe_data)
+        full_text = extract_transcript_text(transcribe_data)
         if len(full_text.split()) < 5:
             _save_not_recipe(
                 recipe_id,
@@ -639,6 +655,7 @@ def _run_pipeline_sync(
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    """Returns active local LLM, VLM, STT, and translation provider info."""
     return {
         "status": "ok",
         "provider": PROVIDER,
@@ -653,6 +670,7 @@ def health() -> dict[str, Any]:
 
 
 def _recipe_thumbnail(recipe: Recipe) -> Optional[str]:
+    """Returns the first keyframe URL attached to `recipe`, or None."""
     for ing in recipe.ingredients:
         if ing.visualEvidence and ing.visualEvidence.frameUrl:
             return ing.visualEvidence.frameUrl
@@ -664,6 +682,7 @@ def _recipe_thumbnail(recipe: Recipe) -> Optional[str]:
 
 @app.post("/api/auth/register")
 def auth_register(payload: AuthRegisterRequest, response: Response) -> dict[str, Any]:
+    """Registers a new local user and sets an HTTP-only session cookie."""
     try:
         user, token = register_user(
             username=payload.username,
@@ -678,6 +697,7 @@ def auth_register(payload: AuthRegisterRequest, response: Response) -> dict[str,
 
 @app.post("/api/auth/login")
 def auth_login(payload: AuthLoginRequest, response: Response) -> dict[str, Any]:
+    """Authenticates a local user and sets an HTTP-only session cookie."""
     try:
         user, token = authenticate_user(username=payload.username, password=payload.password)
     except ValueError as exc:
@@ -688,6 +708,7 @@ def auth_login(payload: AuthLoginRequest, response: Response) -> dict[str, Any]:
 
 @app.post("/api/auth/logout")
 def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    """Ends the caller's session and clears the session cookie."""
     logout_session(_extract_session_token(request))
     _clear_session_cookie(response)
     return {"ok": True}
@@ -695,12 +716,14 @@ def auth_logout(request: Request, response: Response) -> dict[str, Any]:
 
 @app.get("/api/auth/me")
 def auth_me(request: Request) -> dict[str, Any]:
+    """Returns the signed-in user's profile or HTTP 401."""
     user = _require_user(request)
     return {"user": user}
 
 
 @app.get("/api/users")
 def list_users() -> list[dict[str, str]]:
+    """Lists registered cooks for the discovery filter dropdown."""
     return list_public_users()
 
 
@@ -714,6 +737,7 @@ def list_recipes(
     scope: str = "all",
     curated_only: bool = False,
 ) -> list[dict[str, Any]]:
+    """Lists visible recipes with status/cook/language filtering and two-tier search ranking."""
     current_user = _get_current_user(request)
     files = sorted(
         (p for p in RECIPES_DIR.glob("*.json") if not p.name.endswith(".meta.json")),
@@ -812,6 +836,7 @@ async def create_recipe(
     transcript: Optional[UploadFile] = File(default=None),
     language: str = Form(default="auto"),
 ) -> dict[str, Any]:
+    """Accepts an uploaded audio/video clip or Transcribe JSON and queues background extraction."""
     current_user = _require_user(request)
     lang_clean = (language or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
@@ -941,23 +966,12 @@ async def transcribe_voice_clip(
             tmp_path.unlink(missing_ok=True)
 
 
-_TRANSLATE_LANGUAGES: dict[str, str] = {
-    "en": "English",
-    "hi": "Hindi",
-    "te": "Telugu",
-}
-
-
-def _translate_with_sarvam(text: str, target_lang: str, _api_key: str = "") -> Optional[str]:
-    return _cloud_translate_with_sarvam(text, target_lang)
-
-
 @app.post("/api/translate")
 def translate_text(payload: TranslateRequest) -> dict[str, Any]:
     """Translates text into English, Hindi, or Telugu using Sarvam AI (preferred) or local Ollama."""
     text = (payload.text or "").strip()
     lang = (payload.targetLang or "en").strip().lower()
-    if not text or lang not in _TRANSLATE_LANGUAGES:
+    if not text or lang not in SUPPORTED_LANGUAGES:
         raise HTTPException(
             status_code=400,
             detail="Provide text and a supported targetLang (en, hi, or te).",
@@ -973,7 +987,7 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
     sarvam_key = os.environ.get("SARVAM_API_KEY", "").strip()
     if sarvam_key:
         try:
-            translated = _translate_with_sarvam(text, lang, sarvam_key)
+            translated = _cloud_translate_with_sarvam(text, lang)
             if translated:
                 _TRANSLATION_CACHE[cache_key] = translated
                 return {"text": translated, "language": lang, "provider": "sarvam"}
@@ -986,7 +1000,7 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
     import httpx
     import ollama
 
-    lang_name = _TRANSLATE_LANGUAGES[lang]
+    lang_name = SUPPORTED_LANGUAGES[lang]
     if lang == "en":
         system_prompt = (
             "The user speaks English, Hindi, or Telugu (including mixed Hinglish/Tenglish). "
@@ -1027,6 +1041,7 @@ def translate_text(payload: TranslateRequest) -> dict[str, Any]:
 
 @app.get("/api/recipes/{recipe_id}")
 def get_recipe(recipe_id: str, request: Request) -> dict[str, Any]:
+    """Returns recipe details (checking ephemeral failures and owner visibility rules)."""
     current_user = _get_current_user(request)
     if recipe_id in _EPHEMERAL_RESULTS:
         ephem = _EPHEMERAL_RESULTS[recipe_id]
@@ -1183,6 +1198,7 @@ def delete_recipe(recipe_id: str, request: Request) -> dict[str, Any]:
 
 @app.post("/api/recipes/{recipe_id}/answers")
 def submit_answer(recipe_id: str, payload: AnswerSubmission, request: Request) -> dict[str, Any]:
+    """Saves a cook's answer for an unclear item and regenerates the curated method when ready."""
     current_user = _require_user(request)
     recipe = _load_recipe(recipe_id)
     if not _is_recipe_owner(recipe, current_user):
@@ -1211,6 +1227,7 @@ def submit_answer(recipe_id: str, payload: AnswerSubmission, request: Request) -
 
 @app.get("/api/audio/{recipe_id}")
 def get_media(recipe_id: str, request: Request) -> FileResponse:
+    """Streams the stored local audio or video file for playback."""
     current_user = _get_current_user(request)
     recipe = _load_recipe(recipe_id)
     if not _can_view_recipe(recipe, current_user):
@@ -1232,6 +1249,7 @@ def get_media(recipe_id: str, request: Request) -> FileResponse:
 
 @app.get("/api/frames/{recipe_id}/{frame_name}")
 def get_frame(recipe_id: str, frame_name: str, request: Request) -> FileResponse:
+    """Serves a path-traversal-safe JPEG keyframe extracted from a local video."""
     safe_recipe = Path(recipe_id).name
     safe_frame = Path(frame_name).name
     if safe_recipe != recipe_id or safe_frame != frame_name or not safe_frame.endswith(".jpg"):

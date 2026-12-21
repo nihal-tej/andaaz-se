@@ -4,11 +4,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
 import os
-import re
 from typing import Any, Callable, Optional
 
 from agent import extract as _extract_mod
-from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION
+from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION, extract_json_object
 from agent.schema import FollowUpQuestion, Recipe
 from agent.verify import normalize_text
 
@@ -29,22 +28,9 @@ Return ONLY valid JSON:
 - "unsure": the quote is too vague, garbled, or ambiguous to confirm."""
 
 
-def _extract_json_object(raw_text: str) -> str:
-    text = raw_text.strip()
-    if text.startswith("{") and text.endswith("}"):
-        return text
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL)
-    if fenced:
-        return fenced.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
-
-
 def _parse_judge_json(raw_content: str) -> tuple[str, str]:
-    parsed: dict[str, Any] = json.loads(_extract_json_object(raw_content or "{}"))
+    """Parses judge JSON output into a normalized `(verdict, reason)` pair."""
+    parsed: dict[str, Any] = json.loads(extract_json_object(raw_content or "{}"))
     verdict = str(parsed.get("verdict") or "unsure").strip().lower()
     if verdict not in {"yes", "no", "unsure"}:
         verdict = "unsure"
@@ -53,6 +39,7 @@ def _parse_judge_json(raw_content: str) -> tuple[str, str]:
 
 
 def _judge_user_prompt(item_type: str, claim: str, quote: str) -> str:
+    """Formats the user prompt comparing an English claim against its spoken quote."""
     return (
         f"Type: {item_type}\n"
         f"Extracted English claim: {claim}\n"
@@ -61,6 +48,7 @@ def _judge_user_prompt(item_type: str, claim: str, quote: str) -> str:
 
 
 def _call_ollama_judge(item_type: str, claim: str, quote: str, model_id: str) -> tuple[str, str]:
+    """Calls local Ollama to verify semantic support for a single extracted item."""
     import httpx
     import ollama
 
@@ -90,6 +78,7 @@ def _call_bedrock_judge(
     model_id: str,
     region_name: str,
 ) -> tuple[str, str]:
+    """Calls Amazon Bedrock Converse to verify semantic support for a single extracted item."""
     client = _extract_mod._get_bedrock_client(region_name)
     response = client.converse(
         modelId=model_id,

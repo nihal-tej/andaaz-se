@@ -88,6 +88,7 @@ _BEDROCK_CLIENT = None
 
 
 def _allowed_aws_extensions() -> set[str]:
+    """Returns allowed upload file extensions based on the active cloud STT provider."""
     try:
         provider = resolve_stt_provider()
         if provider == "groq":
@@ -100,6 +101,7 @@ def _allowed_aws_extensions() -> set[str]:
 
 
 def _get_s3():
+    """Returns a cached S3 client."""
     global _S3_CLIENT
     if _S3_CLIENT is None:
         _S3_CLIENT = boto3.client("s3", region_name=os.environ.get("AWS_REGION", AWS_REGION))
@@ -107,6 +109,7 @@ def _get_s3():
 
 
 def _get_table():
+    """Returns the DynamoDB Recipes table handle."""
     global _DDB_TABLE
     name = os.environ.get("TABLE_NAME", "")
     if _DDB_TABLE is None or _DDB_TABLE.name != name:
@@ -117,6 +120,7 @@ def _get_table():
 
 
 def _get_users_table():
+    """Returns the DynamoDB Users table handle."""
     global _USERS_TABLE
     name = os.environ.get("USERS_TABLE_NAME", "")
     if not name:
@@ -129,6 +133,7 @@ def _get_users_table():
 
 
 def _get_sessions_table():
+    """Returns the DynamoDB Sessions table handle."""
     global _SESSIONS_TABLE
     name = os.environ.get("SESSIONS_TABLE_NAME", "")
     if not name:
@@ -141,6 +146,7 @@ def _get_sessions_table():
 
 
 def _get_transcribe():
+    """Returns a cached Amazon Transcribe client."""
     global _TRANSCRIBE_CLIENT
     if _TRANSCRIBE_CLIENT is None:
         _TRANSCRIBE_CLIENT = boto3.client(
@@ -150,6 +156,7 @@ def _get_transcribe():
 
 
 def _get_lambda():
+    """Returns a cached AWS Lambda client for asynchronous AgentFunction invocation."""
     global _LAMBDA_CLIENT
     if _LAMBDA_CLIENT is None:
         _LAMBDA_CLIENT = boto3.client(
@@ -159,6 +166,7 @@ def _get_lambda():
 
 
 def _get_bedrock():
+    """Returns a cached Bedrock Runtime client for text translation fallback."""
     global _BEDROCK_CLIENT
     if _BEDROCK_CLIENT is None:
         _BEDROCK_CLIENT = boto3.client(
@@ -170,18 +178,22 @@ def _get_bedrock():
 
 
 def _max_upload_mb() -> int:
+    """Returns the configured max upload size in MB."""
     return int(os.environ.get("MAX_UPLOAD_MB", "10"))
 
 
 def _max_upload_bytes() -> int:
+    """Returns the configured max upload size in bytes."""
     return _max_upload_mb() * 1024 * 1024
 
 
 def _upload_ttl() -> int:
+    """Returns presigned S3 upload URL expiration in seconds."""
     return int(os.environ.get("PRESIGNED_UPLOAD_TTL", "900"))
 
 
 def _playback_ttl() -> int:
+    """Returns presigned S3 media/frame playback URL expiration in seconds."""
     return int(os.environ.get("PRESIGNED_PLAYBACK_TTL", "3600"))
 
 
@@ -192,6 +204,7 @@ def _log_event(recipe_id: str, stage: str, **fields: Any) -> None:
 
 
 def _cors_headers(event: dict[str, Any]) -> dict[str, str]:
+    """Builds JSON response headers plus strict origin-matched CORS headers when configured."""
     headers = {"Content-Type": "application/json"}
     allowed_origin = os.environ.get("ALLOWED_ORIGIN", "").strip().rstrip("/")
     if not allowed_origin or allowed_origin == "*":
@@ -214,6 +227,7 @@ def _json_response(
     status_code: int,
     payload: Any,
 ) -> dict[str, Any]:
+    """Formats an API Gateway HTTP API v2 JSON response."""
     return {
         "statusCode": status_code,
         "headers": _cors_headers(event),
@@ -222,6 +236,7 @@ def _json_response(
 
 
 def _extract_session_token(event: dict[str, Any]) -> Optional[str]:
+    """Reads session token from `Authorization: Bearer` header or `andaaz_session` cookie."""
     req_headers = event.get("headers") or {}
     for k, v in req_headers.items():
         if k.lower() == "authorization" and isinstance(v, str):
@@ -245,6 +260,7 @@ def _extract_session_token(event: dict[str, Any]) -> Optional[str]:
 
 
 def _get_current_user(event: dict[str, Any]) -> Optional[dict[str, str]]:
+    """Validates the caller's session token against DynamoDB, deleting expired sessions."""
     token = _extract_session_token(event)
     if not token:
         return None
@@ -276,6 +292,7 @@ def _get_current_user(event: dict[str, Any]) -> Optional[dict[str, str]]:
 def _require_user(
     event: dict[str, Any],
 ) -> tuple[Optional[dict[str, str]], Optional[dict[str, Any]]]:
+    """Returns `(user, None)` if authenticated, otherwise `(None, 401_response)`."""
     user = _get_current_user(event)
     if user is None:
         return None, _error_response(event, 401, "Please log in to continue.")
@@ -283,6 +300,7 @@ def _require_user(
 
 
 def _create_aws_session(user_record: dict[str, Any]) -> str:
+    """Stores a new 7-day TTL session row in DynamoDB and returns its token."""
     now = int(time.time())
     token = secrets.token_urlsafe(32)
     _get_sessions_table().put_item(
@@ -298,11 +316,13 @@ def _create_aws_session(user_record: dict[str, Any]) -> str:
 
 
 def _item_owner_username(item: dict[str, Any]) -> Optional[str]:
+    """Extracts the owner's normalized username from a DynamoDB recipe record."""
     val = str(item.get("ownerUsername") or "").strip()
     return val or None
 
 
 def _is_recipe_owner(item: dict[str, Any], user: Optional[dict[str, str]]) -> bool:
+    """Returns True when `user` owns the given recipe item."""
     if not user:
         return False
     owner_u = _item_owner_username(item)
@@ -310,6 +330,7 @@ def _is_recipe_owner(item: dict[str, Any], user: Optional[dict[str, str]]) -> bo
 
 
 def _can_view_recipe(item: dict[str, Any], user: Optional[dict[str, str]]) -> bool:
+    """Enforces visibility: owners see all states; others only see READY non-rejected recipes."""
     if _is_recipe_owner(item, user):
         return True
     if bool(item.get("notRecipe", False)):
@@ -318,10 +339,12 @@ def _can_view_recipe(item: dict[str, Any], user: Optional[dict[str, str]]) -> bo
 
 
 def _error_response(event: dict[str, Any], status_code: int, detail: str) -> dict[str, Any]:
+    """Returns a FastAPI-compatible `{detail}` error JSON response."""
     return _json_response(event, status_code, {"detail": detail})
 
 
 def _parse_json_body(event: dict[str, Any]) -> dict[str, Any]:
+    """Decodes and validates a JSON object body from an API Gateway event."""
     raw_body = event.get("body")
     if not raw_body:
         return {}
@@ -338,6 +361,7 @@ def _build_curated_recipe(
     *,
     use_llm: bool = False,
 ) -> Optional[dict[str, Any]]:
+    """Builds the curated final recipe summary using Bedrock or deterministic fallback."""
     return generate_curated_recipe(
         recipe,
         model_id=os.environ.get("MODEL_ID", DEFAULT_MODEL_ID),
@@ -353,6 +377,7 @@ def _serialize_aws_recipe(
     current_user: Optional[dict[str, str]] = None,
     include_playback_url: bool = True,
 ) -> dict[str, Any]:
+    """Serializes a DynamoDB recipe record for API output, hiding `blocked` and signing S3 URLs."""
     recipe = Recipe.from_dynamodb_item(item)
     lang_code = recipe.language or item.get("language")
     owner_u = recipe.ownerUsername or _item_owner_username(item)
@@ -425,6 +450,7 @@ def _serialize_aws_recipe(
 
 
 def _resolve_upload_extension(body: dict[str, Any]) -> str:
+    """Validates and normalizes the uploaded media file extension."""
     filename = str(body.get("filename") or "").strip()
     extension = str(body.get("extension") or "").strip()
     if filename:
@@ -443,6 +469,7 @@ def _resolve_upload_extension(body: dict[str, Any]) -> str:
 
 
 def _clean_frame_keys(raw_keys: Any, recipe_id: str) -> list[str]:
+    """Filters client-submitted S3 frame keys to valid `frames/{recipe_id}/frame_<ms>.jpg` paths."""
     if not isinstance(raw_keys, list):
         return []
     pat = re.compile(rf"^frames/{re.escape(recipe_id)}/frame_\d+\.jpg$")
@@ -456,6 +483,7 @@ def _clean_frame_keys(raw_keys: Any, recipe_id: str) -> list[str]:
 
 
 def _presign_frame_url(s3: Any, bucket: str, frame_key: str) -> Optional[str]:
+    """Generates a short-lived presigned GET URL for a stored JPEG keyframe."""
     if not bucket or not frame_key or not frame_key.startswith("frames/"):
         return None
     try:
@@ -469,6 +497,7 @@ def _presign_frame_url(s3: Any, bucket: str, frame_key: str) -> Optional[str]:
 
 
 def _collect_frame_keys_from_item(item: dict[str, Any], rid: str) -> set[str]:
+    """Collects all S3 `frames/{rid}/...` keys referenced on a recipe item for cleanup."""
     keys: set[str] = set()
     for fk in item.get("frameKeys") or []:
         if isinstance(fk, str) and fk.startswith(f"frames/{rid}/"):
@@ -495,6 +524,7 @@ def _invoke_agent_async(
     has_video: Optional[bool] = None,
     frame_keys: Optional[list[str]] = None,
 ) -> None:
+    """Asynchronously triggers `AgentFunction` (`InvocationType="Event"`) to process media."""
     agent_fn = os.environ.get("AGENT_FUNCTION_NAME", "").strip()
     if not agent_fn:
         raise RuntimeError("AGENT_FUNCTION_NAME is not configured.")
@@ -522,6 +552,7 @@ def _start_transcribe_job(
     media_format: str,
     lang_choice: str,
 ) -> None:
+    """Starts an optional Amazon Transcribe job when `TRANSCRIPTION_MODE=transcribe`."""
     transcribe = _get_transcribe()
     prefix = os.environ.get("TRANSCRIBE_JOB_PREFIX", JOB_PREFIX)
     job_name = f"{prefix}{recipe_id}"
@@ -563,6 +594,7 @@ def _start_transcribe_job(
 
 
 def _handle_auth_register(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Handles `POST /auth/register`: creates user in DynamoDB and returns a session token."""
     username = str(body.get("username") or "")
     password = str(body.get("password") or "")
     display_name = body.get("displayName")
@@ -592,6 +624,7 @@ def _handle_auth_register(event: dict[str, Any], body: dict[str, Any]) -> dict[s
 
 
 def _handle_auth_login(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Handles `POST /auth/login`: verifies scrypt digest and issues a 7-day token."""
     clean_user = normalize_username(str(body.get("username") or ""))
     password = str(body.get("password") or "")
     record = _get_users_table().get_item(Key={"username": clean_user}).get("Item")
@@ -603,6 +636,7 @@ def _handle_auth_login(event: dict[str, Any], body: dict[str, Any]) -> dict[str,
 
 
 def _handle_auth_logout(event: dict[str, Any]) -> dict[str, Any]:
+    """Handles `POST /auth/logout`: invalidates the caller's session token."""
     token = _extract_session_token(event)
     if token:
         try:
@@ -613,6 +647,7 @@ def _handle_auth_logout(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_auth_me(event: dict[str, Any]) -> dict[str, Any]:
+    """Handles `GET /auth/me`: returns the authenticated user's profile."""
     user, err = _require_user(event)
     if err is not None:
         return err
@@ -620,6 +655,7 @@ def _handle_auth_me(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_list_users(event: dict[str, Any]) -> dict[str, Any]:
+    """Handles `GET /users`: returns registered cooks for the discovery filter dropdown."""
     users_table = _get_users_table()
     items: list[dict[str, Any]] = []
     scan_kwargs: dict[str, Any] = {"ProjectionExpression": "username, displayName"}
@@ -640,6 +676,7 @@ def _handle_list_users(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _scan_recent_recipe_items(limit: int = 200) -> list[dict[str, Any]]:
+    """Scans DynamoDB recipe records and sorts newest-first by `updatedAt`/`createdAt`."""
     table = _get_table()
     items: list[dict[str, Any]] = []
     scan_kwargs: dict[str, Any] = {}
@@ -658,6 +695,7 @@ def _scan_recent_recipe_items(limit: int = 200) -> list[dict[str, Any]]:
 
 
 def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
+    """Handles `GET /recipes`: applies visibility, filter chips, and two-tier search ranking."""
     current_user = _get_current_user(event)
     params = event.get("queryStringParameters") or {}
     query = str(params.get("q") or "").strip().lower()
@@ -761,6 +799,7 @@ def _handle_list_recipes(event: dict[str, Any]) -> dict[str, Any]:
 def _load_owned_recipe_item(
     event: dict[str, Any], recipe_id: str, user: dict[str, str]
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Loads a recipe from DynamoDB and verifies `user` is its owner (404/403 otherwise)."""
     if not _RECIPE_ID_RE.fullmatch(recipe_id):
         return None, _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
     item = _get_table().get_item(Key={"recipeId": recipe_id}).get("Item")
@@ -774,6 +813,7 @@ def _load_owned_recipe_item(
 
 
 def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Handles `POST /recipes`: creates DynamoDB record and presigned S3 POST upload URLs."""
     current_user, auth_err = _require_user(event)
     if auth_err is not None or current_user is None:
         return auth_err  # type: ignore[return-value]
@@ -871,6 +911,7 @@ def _handle_create_recipe(event: dict[str, Any], body: dict[str, Any]) -> dict[s
 def _handle_process_recipe(
     event: dict[str, Any], recipe_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
+    """Handles `POST /recipes/{id}/process`: verifies S3 upload and invokes AgentFunction."""
     current_user, auth_err = _require_user(event)
     if auth_err is not None or current_user is None:
         return auth_err  # type: ignore[return-value]
@@ -1029,6 +1070,7 @@ def _handle_process_recipe(
 
 
 def _handle_get_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
+    """Handles `GET /recipes/{id}`: enforces visibility and returns presigned playback URLs."""
     if not _RECIPE_ID_RE.fullmatch(recipe_id):
         return _error_response(event, 404, f"Recipe '{recipe_id}' not found.")
 
@@ -1052,6 +1094,7 @@ def _handle_get_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
 def _handle_rename_recipe(
     event: dict[str, Any], recipe_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
+    """Handles `PATCH /recipes/{id}`: renames an owned recipe and syncs `curatedRecipe.title`."""
     current_user, auth_err = _require_user(event)
     if auth_err is not None or current_user is None:
         return auth_err  # type: ignore[return-value]
@@ -1099,6 +1142,7 @@ def _handle_rename_recipe(
 def _handle_submit_answer(
     event: dict[str, Any], recipe_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
+    """Handles `POST /recipes/{id}/answers`: applies cook answers and builds curated recipe."""
     current_user, auth_err = _require_user(event)
     if auth_err is not None or current_user is None:
         return auth_err  # type: ignore[return-value]
@@ -1156,6 +1200,7 @@ def _handle_submit_answer(
 
 
 def _handle_delete_failed_recipes(event: dict[str, Any]) -> dict[str, Any]:
+    """Handles `DELETE /recipes/failed`: deletes all FAILED recipes and S3 objects owned by user."""
     current_user, auth_err = _require_user(event)
     if auth_err is not None or current_user is None:
         return auth_err  # type: ignore[return-value]
@@ -1197,6 +1242,7 @@ def _handle_delete_failed_recipes(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_retry_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
+    """Handles `POST /recipes/{id}/retry`: re-runs processing for a FAILED recipe from S3 media."""
     current_user, auth_err = _require_user(event)
     if auth_err is not None or current_user is None:
         return auth_err  # type: ignore[return-value]
@@ -1301,6 +1347,7 @@ def _handle_retry_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any
 
 
 def _handle_delete_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, Any]:
+    """Handles `DELETE /recipes/{id}`: permanently deletes recipe record, media, frames, and transcript."""
     current_user, auth_err = _require_user(event)
     if auth_err is not None or current_user is None:
         return auth_err  # type: ignore[return-value]
@@ -1329,6 +1376,7 @@ def _handle_delete_recipe(event: dict[str, Any], recipe_id: str) -> dict[str, An
 
 
 def _handle_transcribe_voice(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Handles `POST /transcribe`: transcribes or translates short voice search/answer clips."""
     lang_clean = str(body.get("language") or "auto").strip().lower()
     if lang_clean not in ALLOWED_LANGUAGE_CHOICES:
         return _error_response(
@@ -1396,6 +1444,7 @@ def _handle_transcribe_voice(event: dict[str, Any], body: dict[str, Any]) -> dic
 
 
 def _handle_translate(event: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Handles `POST /translate`: translates cooking text via Sarvam Mayura or Bedrock fallback."""
     text = str(body.get("text") or "").strip()
     lang = str(body.get("targetLang") or "en").strip().lower()
     force = bool(body.get("force", False))
@@ -1466,6 +1515,7 @@ def _handle_translate(event: dict[str, Any], body: dict[str, Any]) -> dict[str, 
 
 
 def _handle_health(event: dict[str, Any]) -> dict[str, Any]:
+    """Handles `GET /health`: returns active cloud models, STT, and translation providers."""
     raw_langs = os.environ.get("LANGUAGES", DEFAULT_LANGUAGES)
     try:
         stt_provider = resolve_stt_provider()
@@ -1489,6 +1539,7 @@ def _handle_health(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _extract_http_route(event: dict[str, Any]) -> tuple[str, str]:
+    """Extracts normalized `(METHOD, path)` from an API Gateway HTTP API v2 event."""
     req_ctx = event.get("requestContext") or {}
     http_info = req_ctx.get("http") or {}
     method = str(http_info.get("method") or event.get("httpMethod") or "GET").upper()

@@ -21,10 +21,12 @@ _USERNAME_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
 
 
 def _ensure_data_dir() -> None:
+    """Creates `local_data/` directory if it does not already exist."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
+    """Reads a JSON dict from disk, returning `{}` on missing or corrupt files."""
     if not path.is_file():
         return {}
     try:
@@ -35,21 +37,25 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _save_json(path: Path, data: dict[str, Any]) -> None:
+    """Writes a JSON object to disk with UTF-8 encoding."""
     _ensure_data_dir()
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def normalize_username(raw: str) -> str:
+    """Trims and lowercases a username so lookups are case-insensitive."""
     return (raw or "").strip().lower()
 
 
 def _hash_password(password: str, salt_hex: str) -> str:
+    """Derives a scrypt password digest hex string using the provided 16-byte hex salt."""
     salt = bytes.fromhex(salt_hex)
     dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
     return dk.hex()
 
 
 def public_user(record: dict[str, Any]) -> dict[str, str]:
+    """Returns only public-safe user fields (`username`, `displayName`), stripping password hashes."""
     return {
         "username": str(record["username"]),
         "displayName": str(record.get("displayName") or record["username"]),
@@ -61,6 +67,7 @@ def validate_registration(
     password: str,
     display_name: Optional[str] = None,
 ) -> tuple[str, str]:
+    """Validates registration inputs and returns `(normalized_username, display_name)`."""
     clean_user = normalize_username(username)
     if not _USERNAME_RE.match(clean_user):
         raise ValueError(
@@ -80,6 +87,7 @@ def build_user_record(
     password: str,
     display_name: Optional[str] = None,
 ) -> dict[str, Any]:
+    """Validates credentials and builds a salted scrypt user record for persistence."""
     clean_user, clean_display = validate_registration(username, password, display_name)
     salt_hex = secrets.token_hex(16)
     return {
@@ -92,6 +100,7 @@ def build_user_record(
 
 
 def verify_user_password(record: Any, password: str) -> bool:
+    """Checks `password` against a stored user record in constant time."""
     if not isinstance(record, dict):
         return False
     salt_hex = str(record.get("salt") or "")
@@ -106,6 +115,7 @@ def verify_user_password(record: Any, password: str) -> bool:
 
 
 def _create_session(user_record: dict[str, Any]) -> str:
+    """Creates a 7-day session token while pruning expired local sessions."""
     now = time.time()
     sessions = _load_json(SESSIONS_FILE)
     # Prune expired sessions opportunistically
@@ -130,6 +140,7 @@ def register_user(
     password: str,
     display_name: Optional[str] = None,
 ) -> tuple[dict[str, str], str]:
+    """Registers a new user locally and returns `(public_user, session_token)`."""
     clean_user, _ = validate_registration(username, password, display_name)
     users = _load_json(USERS_FILE)
     if clean_user in users:
@@ -143,6 +154,7 @@ def register_user(
 
 
 def authenticate_user(username: str, password: str) -> tuple[dict[str, str], str]:
+    """Authenticates an existing user locally and issues a new session token."""
     clean_user = normalize_username(username)
     users = _load_json(USERS_FILE)
     record = users.get(clean_user)
@@ -154,6 +166,7 @@ def authenticate_user(username: str, password: str) -> tuple[dict[str, str], str
 
 
 def get_session_user(token: Optional[str]) -> Optional[dict[str, str]]:
+    """Looks up an active local session token, pruning it if expired."""
     if not token:
         return None
     sessions = _load_json(SESSIONS_FILE)
@@ -174,6 +187,7 @@ def get_session_user(token: Optional[str]) -> Optional[dict[str, str]]:
 
 
 def logout_session(token: Optional[str]) -> None:
+    """Deletes a local session token from disk."""
     if not token:
         return
     sessions = _load_json(SESSIONS_FILE)
@@ -183,6 +197,7 @@ def logout_session(token: Optional[str]) -> None:
 
 
 def list_public_users() -> list[dict[str, str]]:
+    """Lists all registered cooks sorted alphabetically by display name."""
     users = _load_json(USERS_FILE)
     out = [
         public_user(rec)

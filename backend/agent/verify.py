@@ -162,6 +162,7 @@ SENTENCE_END_PUNCT = {".", "?", "!", "।"}
 
 @dataclass
 class TranscriptSegment:
+    """Normalized speech segment with word-level confidences and optional VLM notes."""
     id: int
     start_time: str
     end_time: str
@@ -172,6 +173,7 @@ class TranscriptSegment:
 
 @dataclass
 class RejectedItem:
+    """Draft ingredient or step rejected during deterministic grounding verification."""
     item_type: str  # "ingredient" or "step"
     raw_item: dict[str, Any]
     reason: str
@@ -179,6 +181,7 @@ class RejectedItem:
 
 @dataclass
 class VerificationStats:
+    """Counters summarizing how many hallucinations or uncertainties the verifier caught."""
     total_ingredients: int = 0
     total_steps: int = 0
     rejected_items: int = 0
@@ -189,6 +192,7 @@ class VerificationStats:
 
 @dataclass
 class VerificationResult:
+    """Combined output of `verify_draft`: verified `Recipe`, rejected items, and stats."""
     recipe: Recipe
     rejected: list[RejectedItem] = field(default_factory=list)
     stats: VerificationStats = field(default_factory=VerificationStats)
@@ -199,6 +203,7 @@ class VerificationResult:
 # ---------------------------------------------------------------------------
 
 def _extract_item_word_conf(item: dict[str, Any]) -> Optional[tuple[Optional[float], str, float]]:
+    """Extracts `(start_time, word, confidence)` from a Transcribe `pronunciation` item."""
     if item.get("type") != "pronunciation":
         return None
     alts = item.get("alternatives") or []
@@ -395,6 +400,7 @@ def parse_transcribe_json(transcribe_data: dict[str, Any]) -> list[TranscriptSeg
 # ---------------------------------------------------------------------------
 
 def normalize_text(text: str) -> str:
+    """Normalizes Unicode NFC, converts Indic digits to ASCII, lowercases, and strips punctuation."""
     text = unicodedata.normalize("NFC", text or "")
     text = text.translate(INDIC_DIGITS).lower()
     text = PUNCT_RE.sub(" ", text)
@@ -445,6 +451,7 @@ def quote_matches_segment(quote: str, segment_text: str, threshold: float = 0.72
 
 
 def _parse_numeric_token(tok: str) -> Optional[float]:
+    """Parses a single ASCII numeric token or multilingual number word into a float."""
     if tok in NUMBER_WORDS:
         return NUMBER_WORDS[tok]
     if re.fullmatch(r"\d+(?:\.\d+)?", tok):

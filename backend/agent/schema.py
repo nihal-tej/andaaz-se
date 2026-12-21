@@ -33,12 +33,14 @@ _WS_RE = re.compile(r"\s+")
 
 
 def _clean_text(value: Any) -> str:
+    """Collapses internal whitespace and strips leading/trailing spaces."""
     if value is None:
         return ""
     return _WS_RE.sub(" ", str(value)).strip()
 
 
 def _clean_optional_text(value: Any) -> Optional[str]:
+    """Normalizes placeholder null-like strings (`'N/A'`, `'unknown'`, etc.) to `None`."""
     text = _clean_text(value)
     if text.lower() in _NULL_STRINGS:
         return None
@@ -122,6 +124,7 @@ def _from_dynamodb_decimals(obj: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 class DraftIngredient(BaseModel):
+    """Unverified ingredient extracted by the LLM (intentionally excludes timestamps)."""
     model_config = ConfigDict(extra="ignore")
 
     name: str = Field(description="Concise ingredient name in English.")
@@ -154,6 +157,7 @@ class DraftIngredient(BaseModel):
 
 
 class DraftStep(BaseModel):
+    """Unverified cooking step extracted by the LLM (intentionally excludes timestamps)."""
     model_config = ConfigDict(extra="ignore")
 
     text: str = Field(description="Clear, beginner-friendly cooking step in English.")
@@ -186,6 +190,7 @@ class DraftStep(BaseModel):
 
 
 class DraftQuestion(BaseModel):
+    """Optional clarifying question emitted by the extraction LLM."""
     model_config = ConfigDict(extra="ignore")
 
     text: str = Field(
@@ -208,6 +213,7 @@ class DraftQuestion(BaseModel):
 
 
 class DraftRecipe(BaseModel):
+    """Untrusted LLM output container validated and timestamp-grounded by `verify_draft`."""
     model_config = ConfigDict(extra="ignore")
 
     title: str = Field(
@@ -264,6 +270,7 @@ class VisualEvidence(BaseModel):
 
 
 class Ingredient(BaseModel):
+    """Verified ingredient bound to a real transcript quote and start timestamp."""
     model_config = ConfigDict(extra="ignore")
 
     name: str
@@ -291,6 +298,7 @@ class Ingredient(BaseModel):
 
 
 class Step(BaseModel):
+    """Verified cooking step bound to a verbatim quote and start timestamp."""
     model_config = ConfigDict(extra="ignore")
 
     text: str
@@ -318,6 +326,7 @@ class Step(BaseModel):
 
 
 class FollowUpQuestion(BaseModel):
+    """Actionable question for the cook linked to an ingredient, step, or blocked item."""
     model_config = ConfigDict(extra="ignore")
 
     id: str
@@ -374,6 +383,7 @@ class AnswerSubmission(BaseModel):
 
 
 class Recipe(BaseModel):
+    """Canonical recipe record stored in DynamoDB / local JSON and returned by API endpoints."""
     model_config = ConfigDict(extra="ignore")
 
     recipeId: str

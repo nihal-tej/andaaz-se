@@ -7,7 +7,7 @@ import re
 from typing import Any, Callable, Optional
 
 from agent import extract as _extract_mod
-from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION
+from agent.extract import DEFAULT_MODEL_ID, DEFAULT_REGION, extract_json_object
 from agent.schema import Recipe
 from agent.verify import normalize_text
 
@@ -30,21 +30,8 @@ Rules:
 6. Always return at least 1 clear step whenever ingredients or steps exist."""
 
 
-def _extract_json_object(raw_text: str) -> str:
-    text = raw_text.strip()
-    if text.startswith("{") and text.endswith("}"):
-        return text
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL)
-    if fenced:
-        return fenced.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
-
-
 def _build_curated_ingredients(recipe: Recipe) -> list[dict[str, Any]]:
+    """Projects verified recipe ingredients into the summary list for curatedRecipe."""
     return [
         {"name": i.name, "quantity": i.quantity, "state": i.state}
         for i in recipe.ingredients
@@ -52,6 +39,7 @@ def _build_curated_ingredients(recipe: Recipe) -> list[dict[str, Any]]:
 
 
 def _deterministic_curated_steps(recipe: Recipe) -> list[dict[str, Any]]:
+    """Builds fallback curated steps from verified steps, blocked cooking steps, or ingredients."""
     steps_out: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -114,6 +102,7 @@ def _deterministic_curated_steps(recipe: Recipe) -> list[dict[str, Any]]:
 
 
 def _build_curate_user_prompt(recipe: Recipe) -> str:
+    """Formats verified ingredients, steps, answers, and blocked context for curation."""
     ing_lines = [
         f"- {i.name}: {i.quantity or '[not said]'} (state={i.state})"
         for i in recipe.ingredients
@@ -154,6 +143,7 @@ def _build_curate_user_prompt(recipe: Recipe) -> str:
 
 
 def _call_ollama_curate(recipe: Recipe, model_id: str) -> dict[str, Any]:
+    """Generates a polished cooking method using local Ollama."""
     import httpx
     import ollama
 
@@ -172,7 +162,7 @@ def _call_ollama_curate(recipe: Recipe, model_id: str) -> dict[str, Any]:
     )
     msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
     content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
-    return json.loads(_extract_json_object(content or "{}"))
+    return json.loads(extract_json_object(content or "{}"))
 
 
 def _call_bedrock_curate(
@@ -180,6 +170,7 @@ def _call_bedrock_curate(
     model_id: str,
     region_name: str,
 ) -> dict[str, Any]:
+    """Generates a polished cooking method using Amazon Bedrock Converse."""
     client = _extract_mod._get_bedrock_client(region_name)
     resp = client.converse(
         modelId=model_id,
@@ -191,7 +182,7 @@ def _call_bedrock_curate(
     content = "\n".join(
         b["text"] for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
     )
-    return json.loads(_extract_json_object(content or "{}"))
+    return json.loads(extract_json_object(content or "{}"))
 
 
 def generate_curated_recipe(

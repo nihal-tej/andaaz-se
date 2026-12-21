@@ -150,11 +150,16 @@ function setBusy(busy) {
 }
 
 function stopMedia() {
-  const audioEl = el("recipe-audio");
-  const videoEl = el("recipe-video");
-  audioEl.pause();
-  videoEl.pause();
+  el("recipe-audio").pause();
+  el("recipe-video").pause();
   if (window.speechSynthesis) window.speechSynthesis.cancel();
+}
+
+/** Stops playback and clears `src` so stale media streams never linger across recipes. */
+function resetMediaElement(mediaEl) {
+  mediaEl.pause();
+  mediaEl.removeAttribute("src");
+  mediaEl.load();
 }
 
 const SPEECH_LANG_MAP = {
@@ -837,7 +842,8 @@ async function fetchAndRender(recipeId) {
   }
 }
 
-function formatScaledQuantity(qty, factor, _state) {
+/** Multiplies every numeric amount in `qty` by `factor` for recipe scaling. */
+function formatScaledQuantity(qty, factor) {
   if (!qty) return null;
   if (factor === 1) return qty;
   return qty.replace(/(\d+(?:\.\d+)?)/g, (numStr) => {
@@ -1162,9 +1168,7 @@ function renderRecipe(recipe) {
     if (currentMediaType === "video") {
       audioBar.classList.add("is-video");
       mediaTitle.textContent = "Original Video";
-      audioEl.pause();
-      audioEl.removeAttribute("src");
-      audioEl.load();
+      resetMediaElement(audioEl);
       audioEl.classList.add("hidden");
       videoEl.classList.remove("hidden");
       if (!videoEl.getAttribute("src") || videoEl.dataset.recipeId !== recipe.recipeId) {
@@ -1175,9 +1179,7 @@ function renderRecipe(recipe) {
     } else {
       audioBar.classList.remove("is-video");
       mediaTitle.textContent = "Original Audio";
-      videoEl.pause();
-      videoEl.removeAttribute("src");
-      videoEl.load();
+      resetMediaElement(videoEl);
       videoEl.classList.add("hidden");
       audioEl.classList.remove("hidden");
       if (!audioEl.getAttribute("src") || audioEl.dataset.recipeId !== recipe.recipeId) {
@@ -1189,12 +1191,8 @@ function renderRecipe(recipe) {
   } else {
     audioBar.classList.add("hidden");
     audioBar.classList.remove("is-video");
-    audioEl.pause();
-    audioEl.removeAttribute("src");
-    audioEl.load();
-    videoEl.pause();
-    videoEl.removeAttribute("src");
-    videoEl.load();
+    resetMediaElement(audioEl);
+    resetMediaElement(videoEl);
   }
 
   const notRecipeBox = el("not-recipe-box");
@@ -1330,7 +1328,7 @@ function renderRecipe(recipe) {
   ingList.innerHTML = (recipe.ingredients || []).length
     ? recipe.ingredients
         .map((ing, idx) => {
-          const shownQty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+          const shownQty = formatScaledQuantity(ing.quantity, currentScale);
           const inlineQ = renderInlineQuestion(openQuestionFor("ingredient", idx));
           return `
         <li class="item-card">
@@ -1440,7 +1438,7 @@ function renderCuratedFinalRecipe(recipe) {
   const ingHtml = curatedIngs.length
     ? `<ul class="curated-final-list curated-check-list">${curatedIngs
         .map((ing, idx) => {
-          const shownQty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+          const shownQty = formatScaledQuantity(ing.quantity, currentScale);
           const checked = _checkedIngredients.has(idx);
           return `<li class="curated-check-item ${checked ? "is-checked" : ""}">
             <label class="curated-check-label">
@@ -1510,7 +1508,7 @@ window.downloadCuratedMarkdown = function () {
   }
   lines.push("", "## Ingredients");
   for (const ing of curatedIngs) {
-    const qty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+    const qty = formatScaledQuantity(ing.quantity, currentScale);
     lines.push(qty ? `- **${ing.name}** — ${qty}` : `- **${ing.name}**`);
   }
   lines.push("", "## Method");
@@ -1546,7 +1544,7 @@ window.copyCuratedRecipe = async function () {
     : (recipe.steps || []);
   const lines = [curatedTitle, "", "Ingredients:"];
   for (const ing of curatedIngs) {
-    const qty = formatScaledQuantity(ing.quantity, currentScale, ing.state);
+    const qty = formatScaledQuantity(ing.quantity, currentScale);
     lines.push(qty ? `- ${ing.name}: ${qty}` : `- ${ing.name}`);
   }
   lines.push("", "Method:");
@@ -1597,6 +1595,11 @@ window.submitAnswer = async function (event, questionId) {
   showToast("Recipe updated from family answer.");
 };
 
+/**
+ * Extracts up to `maxFrames` JPEG keyframes from a local video file using an offscreen
+ * `<video>` + `<canvas>` so AWS Mode has thumbnails and visual evidence without server ffmpeg.
+ * Returns `{ hasVideo: false, frames: [] }` for audio-only files.
+ */
 async function extractVideoFramesAws(file, maxFrames = 6) {
   const name = String(file?.name || "").toLowerCase();
   const mime = String(file?.type || "").toLowerCase();

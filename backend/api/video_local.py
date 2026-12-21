@@ -3,13 +3,20 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
-from agent.schema import Recipe, VisualEvidence
+from agent.extract import extract_json_object
+from agent.schema import VisualEvidence
+from agent.video_bedrock import (
+    attach_visual_evidence,
+    clean_vision_field,
+    parse_optional_bool,
+    pick_evenly,
+    safe_nonneg_float,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,21 +37,8 @@ Return ONLY valid JSON:
 - `onScreenText`: any recipe title, ingredient name, or quantity written on screen, or null if none."""
 
 
-def _extract_json_object(raw_text: str) -> str:
-    text = raw_text.strip()
-    if text.startswith("{") and text.endswith("}"):
-        return text
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL)
-    if fenced:
-        return fenced.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return text[start : end + 1]
-    return text
-
-
 def has_video_stream(media_path: Path) -> bool:
+    """Returns True when `ffprobe` detects a video stream inside `media_path`."""
     if not shutil.which("ffprobe") or not media_path.is_file():
         return False
     proc = subprocess.run(
@@ -70,6 +64,7 @@ def has_video_stream(media_path: Path) -> bool:
 
 
 def extract_frame_at(media_path: Path, timestamp_sec: float, dest_path: Path) -> bool:
+    """Extracts a single scaled JPEG keyframe at `timestamp_sec` using `ffmpeg`."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return False
@@ -99,33 +94,13 @@ def extract_frame_at(media_path: Path, timestamp_sec: float, dest_path: Path) ->
     return proc.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size > 200
 
 
-def _clean_field(val: Any) -> Optional[str]:
-    if not val:
-        return None
-    text = str(val).strip()
-    if text.lower() in {"null", "none", "n/a"}:
-        return None
-    return text or None
-
-
-def _parse_bool_optional(val: Any) -> Optional[bool]:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in {"true", "yes", "1"}:
-            return True
-        if low in {"false", "no", "0"}:
-            return False
-    return None
-
-
 def _analyze_frame_with_ollama(
     frame_path: Path,
     context_label: str,
     model_id: str,
     host: str,
 ) -> tuple[Optional[bool], Optional[str], Optional[str], Optional[str]]:
+    """Sends one JPEG keyframe and its spoken context to the local Ollama vision model."""
     import httpx
     import ollama
 
@@ -152,33 +127,16 @@ def _analyze_frame_with_ollama(
         return None, None, None, None
 
     try:
-        parsed: dict[str, Any] = json.loads(_extract_json_object(content))
+        parsed: dict[str, Any] = json.loads(extract_json_object(content))
     except Exception:
         return None, None, None, None
 
     return (
-        _parse_bool_optional(parsed.get("isCookingVideo")),
-        _clean_field(parsed.get("gesture")),
-        _clean_field(parsed.get("observation")),
-        _clean_field(parsed.get("onScreenText")),
+        parse_optional_bool(parsed.get("isCookingVideo")),
+        clean_vision_field(parsed.get("gesture")),
+        clean_vision_field(parsed.get("observation")),
+        clean_vision_field(parsed.get("onScreenText")),
     )
-
-
-def _safe_float(val: str) -> float:
-    try:
-        return max(0.0, float(val))
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _pick_evenly(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    if len(items) <= limit:
-        return items
-    if limit <= 1:
-        return [items[0]]
-    step = (len(items) - 1) / (limit - 1)
-    indices = sorted({round(i * step) for i in range(limit)})
-    return [items[i] for i in indices]
 
 
 def analyze_video_segments(
@@ -207,7 +165,7 @@ def analyze_video_segments(
 
     host = os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
     model_id = os.environ.get("OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL)
-    chosen = _pick_evenly(audio_segments, max_frames)
+    chosen = pick_evenly(audio_segments, max_frames)
     visual_by_seg: dict[int, VisualEvidence] = {}
     extracted_cache: dict[int, tuple[str, Path]] = {}
     cooking_votes: list[bool] = []
@@ -222,7 +180,7 @@ def analyze_video_segments(
         if seg_id < 0:
             continue
 
-        sample_sec = _safe_float(str(seg.get("start_time", "0.0"))) + 0.5
+        sample_sec = safe_nonneg_float(str(seg.get("start_time", "0.0"))) + 0.5
         bucket_ms = int(round(sample_sec * 1000))
         if bucket_ms in extracted_cache:
             frame_name, frame_path = extracted_cache[bucket_ms]
@@ -281,19 +239,11 @@ def analyze_video_segments(
     return visual_by_seg, video_is_cooking
 
 
-def attach_visual_evidence(
-    recipe: Recipe,
-    visual_by_seg: dict[int, VisualEvidence],
-) -> Recipe:
-    """Attaches pre-computed segment VisualEvidence onto verified ingredients and steps."""
-    if not visual_by_seg:
-        return recipe
-    for ing in recipe.ingredients:
-        ev = visual_by_seg.get(ing.segmentId)
-        if ev is not None:
-            ing.visualEvidence = ev
-    for step in recipe.steps:
-        ev = visual_by_seg.get(step.segmentId)
-        if ev is not None:
-            step.visualEvidence = ev
-    return recipe
+__all__ = [
+    "DEFAULT_VISION_MODEL",
+    "MAX_VIDEO_FRAMES",
+    "analyze_video_segments",
+    "attach_visual_evidence",
+    "extract_frame_at",
+    "has_video_stream",
+]

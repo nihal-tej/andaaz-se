@@ -65,6 +65,7 @@ _MIME_BY_EXT = {
 
 
 def short_lang_code(raw_code: Optional[str]) -> Optional[str]:
+    """Maps full language tags (e.g. `'en-IN'`, `'Telugu'`) to `'en'`, `'hi'`, `'te'`, or `'ur'`."""
     if not raw_code:
         return None
     return _LANG_SHORT_MAP.get(str(raw_code).strip().lower())
@@ -92,6 +93,7 @@ def resolve_stt_provider() -> str:
 
 
 def extract_transcript_text(transcribe_data: dict[str, Any]) -> str:
+    """Joins full transcript text from Amazon Transcribe `transcripts` or `audio_segments`."""
     results = transcribe_data.get("results") or {}
     parts: list[str] = []
     for t in results.get("transcripts") or []:
@@ -111,6 +113,7 @@ def _build_multipart_body(
     content_type: str,
     file_bytes: bytes,
 ) -> tuple[bytes, str]:
+    """Encodes form fields and a binary file into a `multipart/form-data` request body."""
     boundary = f"----AndaazSe{uuid.uuid4().hex}"
     chunks: list[bytes] = []
     for name, value in fields:
@@ -142,6 +145,7 @@ def _http_json(
     payload: Optional[dict[str, Any]] = None,
     timeout_sec: int = 30,
 ) -> dict[str, Any]:
+    """Performs an HTTP JSON request using stdlib `urllib` (keeps Lambda zip tiny)."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = {"User-Agent": "AndaazSe/1.0", "Accept": "application/json", **(headers or {})}
     if data is not None and "Content-Type" not in req_headers:
@@ -157,10 +161,12 @@ def _http_json(
 # ---------------------------------------------------------------------------
 
 def _sarvam_headers(api_key: str) -> dict[str, str]:
+    """Returns authentication headers for Sarvam AI REST endpoints."""
     return {"api-subscription-key": api_key}
 
 
 def _format_sarvam_http_error(exc: urllib.error.HTTPError, api_label: str) -> str:
+    """Formats a user-friendly error message from a Sarvam AI HTTP failure response."""
     if exc.code in {401, 403}:
         return "Sarvam AI authentication failed (check SARVAM_API_KEY)."
     if exc.code == 429:
@@ -179,6 +185,7 @@ def _format_sarvam_http_error(exc: urllib.error.HTTPError, api_label: str) -> st
 
 
 def _resolve_sarvam_lang(detected_raw: Optional[str], requested: str) -> str:
+    """Resolves final language code (`en`/`hi`/`te`), mapping Urdu confusion to Hindi."""
     if requested in {"en", "hi", "te"}:
         return requested
     short = short_lang_code(detected_raw)
@@ -195,6 +202,7 @@ def call_sarvam_rest_stt(
     language: str = "auto",
     mode: str = "transcribe",
 ) -> dict[str, Any]:
+    """Submits a short (<30s) audio clip to Sarvam REST STT."""
     api_key = os.environ.get("SARVAM_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("SARVAM_API_KEY is not configured.")
@@ -243,6 +251,7 @@ def transcribe_short_sarvam(
     language: str = "auto",
     mode: str = "transcribe",
 ) -> tuple[str, str]:
+    """Transcribes or translates a short voice clip via Sarvam AI and returns `(text, lang)`."""
     data = call_sarvam_rest_stt(audio_bytes, filename, language=language, mode=mode)
     text = str(data.get("transcript") or "").strip()
     resolved = _resolve_sarvam_lang(data.get("language_code"), language)
@@ -363,6 +372,7 @@ def _append_words_to_items(
     *,
     confidence: str,
 ) -> list[int]:
+    """Appends timed words and trailing punctuation in Amazon Transcribe `items` format."""
     indices: list[int] = []
     for ws, we, wt in words:
         trailing = ""
@@ -401,6 +411,7 @@ def _flush_sarvam_word_buf(
     audio_segments: list[dict[str, Any]],
     full_parts: list[str],
 ) -> None:
+    """Converts a buffered group of timed Sarvam words into one `audio_segment`."""
     seg_text = " ".join(wt for _, _, wt in buf).strip()
     if not seg_text:
         return
@@ -543,6 +554,7 @@ def transcribe_long_sarvam(
 
 
 def _detect_sarvam_source_lang(text: str) -> str:
+    """Infers Sarvam source language code from Devanagari or Telugu Unicode script presence."""
     has_dev = bool(_DEVANAGARI_RE.search(text))
     has_tel = bool(_TELUGU_RE.search(text))
     if has_dev and not has_tel:
@@ -553,6 +565,7 @@ def _detect_sarvam_source_lang(text: str) -> str:
 
 
 def translate_with_sarvam(text: str, target_lang: str) -> Optional[str]:
+    """Translates cooking text to `en`, `hi`, or `te` using Sarvam Mayura API."""
     api_key = os.environ.get("SARVAM_API_KEY", "").strip()
     target_code = _SARVAM_LANG_CODES.get(target_lang)
     if not api_key or not target_code:
@@ -594,6 +607,7 @@ def call_groq_whisper_api(
     include_word_timestamps: bool = True,
     timeout_sec: int = 45,
 ) -> dict[str, Any]:
+    """Calls Groq Whisper `verbose_json` transcription endpoint as an optional STT fallback."""
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is not configured in Lambda environment.")
@@ -654,6 +668,7 @@ def transcribe_bytes_with_groq(
     *,
     include_word_timestamps: bool = True,
 ) -> tuple[dict[str, Any], Optional[str]]:
+    """Transcribes audio bytes with Groq Whisper, re-running in Hindi if Urdu is auto-detected."""
     hint_lang = lang_choice if lang_choice in {"en", "hi", "te"} else None
     groq_data = call_groq_whisper_api(
         audio_bytes,
@@ -675,6 +690,7 @@ def transcribe_bytes_with_groq(
 
 
 def _logprob_to_confidence(avg_logprob: Any) -> float:
+    """Converts Whisper segment `avg_logprob` into an approximate `[0.15, 0.99]` confidence."""
     if avg_logprob is None:
         return 0.88
     try:
@@ -690,6 +706,7 @@ def groq_verbose_to_transcribe_json(
     job_name: str,
     resolved_lang: Optional[str] = None,
 ) -> dict[str, Any]:
+    """Normalizes Groq Whisper `verbose_json` output into Amazon Transcribe JSON format."""
     raw_segments = groq_data.get("segments") or []
     raw_words = groq_data.get("words") or []
 

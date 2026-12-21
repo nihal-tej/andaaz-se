@@ -69,6 +69,7 @@ def _build_offline_benchmark() -> tuple[dict, DraftRecipe]:
 
 
 def run_offline_eval() -> int:
+    """Runs the deterministic offline benchmark comparing unchecked drafts vs. verifier + judge."""
     data, draft = _build_offline_benchmark()
     segments = parse_transcribe_json(data)
 
@@ -100,6 +101,7 @@ def run_offline_eval() -> int:
 
 
 def run_live_eval(transcript_path: Path, model_id: str) -> int:
+    """Runs live local Ollama extraction + support judge on a Transcribe JSON file."""
     data = json.loads(transcript_path.read_text(encoding="utf-8"))
     os.environ["MODEL_PROVIDER"] = "ollama"
     os.environ["OLLAMA_MODEL"] = model_id
@@ -124,6 +126,7 @@ def run_live_eval(transcript_path: Path, model_id: str) -> int:
 
 
 def main() -> None:
+    """CLI entrypoint for offline or live baseline evaluation."""
     parser = argparse.ArgumentParser(description="Evaluate plain baseline vs. grounded Andaaz Se pipeline.")
     parser.add_argument("--transcript", type=Path, default=None, help="Path to Transcribe JSON for live Ollama eval.")
     parser.add_argument("--model", default=DEFAULT_OLLAMA_MODEL, help="Local Ollama model ID.")
